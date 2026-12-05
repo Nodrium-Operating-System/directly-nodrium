@@ -1,0 +1,229 @@
+# Nodrium OS - packages.x86_64
+# Archiso paket listesi - Kategorilere gore organize edilmistir
+# Canli ISO: KDE Plasma (Wayland) varsayilan olarak calisir.
+# Hedef sistem kurulumu nodrium-installer icindeki BASE_PACKAGES + KDE seti
+# ile yapilir; bu liste yalnizca CANLI ortamin icerigidir.
+#
+# DEBLOAT (2026-10): Canli ISO'dan cikarilan gereksiz paketler:
+#   - Cakisan/yinelenen ag yigini: iwd, netctl, wireless_tools
+#     (NetworkManager + wpa_supplicant yeterli)
+#   - Yinelenen guvenlik duvari: firewalld (ufw + gufw kaldi)
+#   - Yazdirma yigini: cups, cups-pdf, cups-filters, system-config-printer,
+#     ghostscript, gsfonts (canli ortamda yazdirma gerekmez; hedefe de kurulmaz)
+#   - Oyuncak/istemeyen uygulamalar: conky, redshift, plank, flameshot,
+#     bleachbit, timeshift, gnome-system-monitor, gnome-disk-utility, arandr,
+#     okular, kcalc, figlet, lolcat
+#   - Gereksiz surfucu/yigilar: virtualbox-guest-utils, haveged, texinfo,
+#     man-pages, rate-mirrors (reflector kaldi), lshw, hwinfo, python-pip,
+#     xf86-input-elographics, xf86-input-evdev (libinput yeterli), oxygen
+#   - Yinelenen kodlayicilar: gst-plugins-bad, gst-plugins-ugly, gst-libav
+#     (VLC kendi cozuculerini getirir; gst-plugins-base/good kaldi)
+#   - Fazladan yazi tipleri: ttf-hack, ttf-fira-code, ttf-roboto,
+#     adobe-source-code-pro-fonts (ttf-dejavu + ttf-liberation kaldi)
+#   - 2026-10 (2. tur): GParted (sihirbaz bolumleme yapiyor), Gufw (ufw CLI
+#     yeterli), Timeshift, VLC (canlida medya oynatici gerekmez), vim (nano
+#     yeterli), man-db, memtest86+ (on yukleme menusu sade), bazi xorg-* minik
+#     araclari
+
+### TEMEL SISTEM PAKETLERI ###
+base
+base-devel
+# Cekirdek: Linux Zen. Kurulum sirasinda ALHP x86-64-vN depolari
+# etkinlestirilir; pacstrap linux-zen'i o seviyeye gore derlenmis
+# halinden indirir (v2/v3/v4). Ayri seviye cekirdegi gerekmez.
+linux-zen
+linux-zen-headers
+linux-firmware
+linux-firmware-whence
+mkinitcpio
+mkinitcpio-archiso
+arch-install-scripts
+syslinux
+grub
+efibootmgr
+os-prober
+dosfstools
+mtools
+networkmanager
+network-manager-applet
+wpa_supplicant
+dialog
+bluez
+bluez-utils
+pipewire
+pipewire-pulse
+pipewire-alsa
+pipewire-jack
+wireplumber
+pipewire-audio
+pavucontrol
+sudo
+nano
+git
+wget
+curl
+htop
+fastfetch
+reflector
+pacman-contrib
+bash-completion
+usbutils
+pciutils
+dmidecode
+rsync
+unzip
+zip
+7zip
+less
+which
+inetutils
+nss-mdns
+
+### DOSYA SISTEMI DESTEGI ###
+ntfs-3g
+# exfat-utils kaldirildi: exfatprogs ile cakisir (Conflicts), FUSE tabanli eski surum
+exfatprogs
+btrfs-progs
+xfsprogs
+f2fs-tools
+gvfs
+gvfs-mtp
+gvfs-smb
+gvfs-gphoto2
+gvfs-afc
+gvfs-nfs
+udisks2
+udiskie
+
+### XORG VE WAYLAND ###
+xorg-server
+xorg-xinit
+xorg-xrandr
+xorg-xauth
+xorg-xinput
+xdg-utils
+xdg-user-dirs
+wayland
+xorg-xwayland
+wayland-protocols
+
+### GPU SURUCULERI ###
+mesa
+vulkan-icd-loader
+vulkan-radeon
+vulkan-intel
+xf86-video-amdgpu
+xf86-video-ati
+xf86-video-intel
+xf86-video-nouveau
+xf86-video-vesa
+xf86-video-fbdev
+libva-intel-driver
+xf86-input-libinput
+
+### YAZI TIPLERI ###
+ttf-liberation
+ttf-dejavu
+
+### NODRIUM INSTALLER ###
+python
+python-gobject
+python-pyqt6
+# nodrium-webdock (dx_pkg) PyQt6 WebEngine kullanir; canli ortamda hazir olsun.
+python-pyqt6-webengine
+# nodrium-dm-greeter kimlik dogrulama icin PAM'e baglanir; bu modul olmadan
+# `import pam` hata verir ve greeter HER KULLANICIYA "sifre hatali" der.
+python-pam
+polkit
+polkit-gnome
+shared-mime-info
+tumbler
+
+### CANLI OTURUM - KDE PLASMA ###
+plasma-meta
+kwin
+breeze
+breeze-gtk
+breeze-icons
+konsole
+dolphin
+kate
+ark
+sddm
+qt5-base
+qt5-svg
+qt5-wayland
+qt6-base
+qt6-svg
+adwaita-cursors
+
+### ORTAK MASAUSTU UYGULAMALARI ###
+
+### SES VE MULTIMEDYA ###
+alsa-utils
+alsa-plugins
+# pulseaudio-alsa kaldirildi: sistem PipeWire tabanli (pipewire-alsa + pipewire-pulse),
+# PulseAudio ALSA katmani gereksiz ve cakisabilir
+gst-plugins-base
+gst-plugins-good
+
+### GUVENLIK ###
+ufw
+gnupg
+
+### GELISTIRICI ARACLARI ###
+# NOT: python / python-gobject / python-pyqt6 "NODRIUM INSTALLER" bolumunde zaten var.
+gtk3
+gtk4
+vte3
+glib2
+
+### ZSH — POWERLEVEL10K ###
+# Varsayilan kabuk zsh; tema p10k, otomatik tamamlama autosuggestions.
+# p10k yapilandirmasi (airootfs/etc/skel/.p10k.zsh) ve .zshrc iskelet ile gelir.
+# NOT: zsh-theme-powerlevel10k resmi depolarda YOKTUR (AUR paketidir), bu
+# yuzden burada listelenmez: airootfs/usr/share/nodrium/cache icindeki yerel
+# depodan kurulur (canli: pacman -U, hedef: nodrium-local deposu).
+zsh
+zsh-autosuggestions
+# Nerd Font: p10k ikonlarinin duzgun gorunmesi icin (MesloLGS NF)
+ttf-meslo-nerd
+
+### NODRIUM OZEL ###
+# DEOX Desktop Uploader ve AUR yardimcisi yay burada listelenmez: resmi
+# depolarda yoktur. airootfs/usr/share/nodrium/cache icindeki yerel depodan
+# ([nodrium-local]) customize_airootfs.sh ile CANLI ortama, nodrium-installer
+# ile de HEDEF sisteme pacman ile kurulur.
+plymouth
+# DEOX Desktop Uploader calisma bagimliliklari (canli ortamda yerel .pkg
+# dosyasindan agsiz kurulabilmesi icin; hedefte pacstrap bunlari zaten cozer).
+jq
+libarchive
+nss
+alsa-lib
+at-spi2-core
+libcups
+libdrm
+libxkbcommon
+libxcomposite
+libxdamage
+libxfixes
+libxrandr
+pango
+cairo
+chafa
+lsb-release
+
+### CORTAB (Electron mesajlasma uygulamasi) ###
+# Cortab paketi airootfs/usr/share/nodrium/cache icindeki yerel depodan
+# kurulur (resmi depolarda yoktur). Asagidakiler cortab'in .PKGINFO
+# bagimliliklaridir: eksik oldugunda hem yerel kurulum hem de
+# "deox -S cortab" komutu pacman'da "missing dependency" hatasiyla durur.
+libnotify
+libsecret
+libxss
+libxtst
+
+### EK ARACLAR ###
+archlinux-keyring
+pacman-mirrorlist

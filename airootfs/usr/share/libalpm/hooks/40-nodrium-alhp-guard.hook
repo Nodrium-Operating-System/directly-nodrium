@@ -1,0 +1,14 @@
+[Trigger]
+# Her paket yükseltmesinden ÖNCE çalışır. Tek tek paket kurulumlarında
+# (`pacman -S paket`) tetiklenmez; yükseltme işlemlerinde tetiklenir.
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Nodrium: ALHP senkron kontrolu (kismi guncellemeyi engeller)
+When = PreTransaction
+# Betik 1 dönerse pacman işlemi TAMAMEN iptal edilir. Bu anahtar olmadan
+# kanca hatası yalnızca uyarı olarak basılır ve işlem devam eder.
+AbortOnFail
+Exec = /usr/local/bin/nodrium-alhp-guard

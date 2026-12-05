@@ -1,0 +1,11 @@
+[Trigger]
+# Herhangi bir paketin YÜKSELTİLMESİ bu kancayı tetikler. "pacman -Syu"
+# çalıştırıldığında DEOX paketleri de güncellenir.
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Nodrium DEOX paketlerini günceller (deox -Syu)
+When = PostTransaction
+Exec = /usr/local/bin/nodrium-deox-sync

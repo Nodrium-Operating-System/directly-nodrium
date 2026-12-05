@@ -1,0 +1,168 @@
+/* Nodrium OS - Nodrium-Dark GTK3 Tema
+ * Arc Dark tabanlı, Nodrium mavi paleti ile özelleştirilmiş
+ * Palet logodan türetildi (ana ton #000080):
+ *   #0A1A4A koyu lacivert   #1F3FD8 canlı mavi (vurgu)
+ *   #4D7BFF açık mavi        #0D1330 / #05070F arka plan
+ *   #EAEAEA açık metin       #8FA0C8 ikincil metin
+ */
+
+@define-color nodrium_primary #0A1A4A;
+@define-color nodrium_accent #1F3FD8;
+@define-color nodrium_accent2 #4D7BFF;
+@define-color nodrium_bg_dark #05070F;
+@define-color nodrium_bg #0D1330;
+@define-color nodrium_text #EAEAEA;
+@define-color nodrium_text2 #8FA0C8;
+@define-color nodrium_border #0A1A4A;
+@define-color nodrium_selected_bg #1F3FD8;
+@define-color nodrium_selected_fg #ffffff;
+
+/* Temel */
+* {
+  -GtkWidget-window-dragging: true;
+}
+
+window, dialog, messagedialog {
+  background-color: @nodrium_bg_dark;
+  color: @nodrium_text;
+}
+
+headerbar, .titlebar {
+  background: linear-gradient(135deg, @nodrium_primary 0%, @nodrium_bg 100%);
+  color: @nodrium_text;
+  border-bottom: 1px solid @nodrium_border;
+  padding: 6px;
+}
+
+headerbar button {
+  background-color: @nodrium_bg;
+  color: @nodrium_text;
+  border-radius: 6px;
+  border: 1px solid @nodrium_border;
+  padding: 6px 12px;
+}
+
+headerbar button:hover {
+  background-color: @nodrium_primary;
+  border-color: @nodrium_accent;
+}
+
+/* Butonlar */
+button {
+  background-color: @nodrium_bg;
+  color: @nodrium_text;
+  border: 1px solid @nodrium_border;
+  border-radius: 8px;
+  padding: 6px 12px;
+  transition: all 200ms ease;
+}
+
+button:hover {
+  background-color: @nodrium_primary;
+  border-color: @nodrium_accent;
+}
+
+button:active, button:checked {
+  background-color: @nodrium_accent;
+  color: white;
+  border-color: @nodrium_accent;
+}
+
+button.suggested-action {
+  background: linear-gradient(135deg, @nodrium_primary 0%, @nodrium_accent 100%);
+  color: white;
+  border: none;
+  font-weight: bold;
+}
+
+button.suggested-action:hover {
+  background: linear-gradient(135deg, @nodrium_accent 0%, @nodrium_primary 100%);
+}
+
+/* Giriş alanları */
+entry, textview {
+  background-color: @nodrium_bg;
+  color: @nodrium_text;
+  border: 1px solid @nodrium_border;
+  border-radius: 8px;
+  padding: 6px 10px;
+  caret-color: @nodrium_accent;
+}
+
+entry:focus {
+  border-color: @nodrium_accent;
+  box-shadow: 0 0 0 2px alpha(@nodrium_accent, 0.3);
+}
+
+/* Liste ve ağaç */
+list, treeview {
+  background-color: @nodrium_bg_dark;
+  color: @nodrium_text;
+}
+
+list row:selected, treeview:selected {
+  background-color: @nodrium_accent;
+  color: white;
+}
+
+/* Menü */
+menu, popover {
+  background-color: @nodrium_bg;
+  color: @nodrium_text;
+  border: 1px solid @nodrium_border;
+  border-radius: 10px;
+  padding: 6px;
+}
+
+menuitem:hover {
+  background-color: @nodrium_primary;
+  color: white;
+  border-radius: 6px;
+}
+
+/* Sekmeler */
+notebook header {
+  background-color: @nodrium_bg_dark;
+  border-bottom: 1px solid @nodrium_border;
+}
+
+notebook tab {
+  background-color: @nodrium_bg;
+  color: @nodrium_text2;
+  border-radius: 8px 8px 0 0;
+  padding: 8px 16px;
+  margin-right: 4px;
+}
+
+notebook tab:checked {
+  background-color: @nodrium_primary;
+  color: @nodrium_text;
+  border-bottom: 2px solid @nodrium_accent;
+}
+
+/* Kaydırma çubuğu */
+scrollbar slider {
+  background-color: @nodrium_border;
+  border-radius: 10px;
+  min-width: 8px;
+  min-height: 8px;
+}
+
+scrollbar slider:hover {
+  background-color: @nodrium_accent;
+}
+
+/* Tooltip */
+tooltip {
+  background-color: @nodrium_bg;
+  color: @nodrium_text;
+  border: 1px solid @nodrium_accent;
+  border-radius: 8px;
+  padding: 6px;
+}
+
+/* Seçim */
+selection {
+  background-color: @nodrium_accent;
+  color: white;
+}

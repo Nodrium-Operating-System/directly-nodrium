@@ -1,0 +1,14 @@
+{
+  "logo": {
+    "type": "file",
+    "source": "~/.config/fastfetch/logo.txt",
+    "padding": {
+      "top": 0,
+      "left": 0,
+      "right": 4
+    },
+    "color": {
+      "1": "blue"
+    }
+  }
+}

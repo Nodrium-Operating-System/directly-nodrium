@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Nodrium-Dark
+Comment=Nodrium OS koyu tema - Arc Dark tabanlı (#0A1A4A, #1F3FD8, #4D7BFF)
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Nodrium-Dark
+MetacityTheme=Nodrium-Dark
+IconTheme=Nodrium-Icons
+CursorTheme=Bibata-Modern-Classic
+ButtonLayout=close,minimize,maximize:menu

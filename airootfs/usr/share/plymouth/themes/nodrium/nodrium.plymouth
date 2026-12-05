@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Nodrium
+Description=Nodrium OS acilis temasi
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/nodrium
+ScriptFile=/usr/share/plymouth/themes/nodrium/nodrium.script

@@ -1,0 +1,112 @@
+#!/bin/bash
+# nodrium-dx-pkg — dx_pkg dosyasındaki DEOX komutlarını uygular.
+#
+# Kullanım:
+#   nodrium-dx-pkg [dosya]
+#
+# Dosya verilmezse /etc/nodrium/dx_pkg okunur.
+#
+# Bu betik hem canlı ISO hazırlanırken (customize_airootfs.sh) hem de
+# kurulum sonrası hedef chroot içinde (nodrium-installer) çalışır. Tek
+# uygulama noktası burasıdır; başka yerde DEOX paket listesi tutulmaz.
+#
+# Davranış:
+#   • Ağ yoksa, DEOX kurulu değilse veya paket bulunamazsa UYARI yazılır,
+#     işlem DURMAZ. Derleme/kurulum asla bu yüzden düşmez.
+#   • Her komut için zaman aşımı vardır (varsayılan 300 sn).
+#
+# Çıkış kodu: her zaman 0 (en iyi çaba). Uyarılar stderr'e yazılır.
+
+set -u
+
+DX_FILE="${1:-/etc/nodrium/dx_pkg}"
+TIMEOUT_SECONDS="${NODRIUM_DX_TIMEOUT:-300}"
+
+say()  { printf '  dx_pkg: %s\n' "$*"; }
+warn() { printf '  dx_pkg UYARI: %s\n' "$*" >&2; }
+
+if [ ! -f "$DX_FILE" ]; then
+	say "dosya yok ($DX_FILE) — atlandı"
+	exit 0
+fi
+
+if ! command -v deox >/dev/null 2>&1; then
+	warn "deox kurulu değil — dx_pkg atlandı"
+	exit 0
+fi
+
+# --- Ağ/DNS hazırlığı -----------------------------------------------------
+# customize chroot'unda /etc/resolv.conf boş olabilir; DEOX indirme yapamaz.
+# Yalnızca dosya YOKSA/BOŞSA dokunulur (kurulu sistemde NetworkManager
+# yönetir, ona karışılmaz).
+if [ ! -s /etc/resolv.conf ]; then
+	printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null \
+		&& say "resolv.conf yoktu — geçici DNS yazıldı" \
+		|| warn "resolv.conf yazılamadı"
+fi
+
+# --- Etkileşimsiz çalışma -------------------------------------------------
+# Bu betik TTY'siz ortamda (ISO derlemesi, arch-chroot) çalışır. DEOX
+# normalde "Devam edilsin mi?" diye sorar; TTY yoksa onay okunamaz ve
+# kurulum sessizce iptal olur. DEOX_ASSUME_YES=1 otomasyon kanalıdır.
+# Kullanıcı isterse kendi değerini vererek bunu değiştirebilir.
+export DEOX_ASSUME_YES="${DEOX_ASSUME_YES:-1}"
+
+# `timeout` varsa kullan; yoksa doğrudan çalıştır.
+run_limited() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$TIMEOUT_SECONDS" "$@"
+	else
+		"$@"
+	fi
+}
+
+# --- Satırları uygula -----------------------------------------------------
+applied=0
+failed=0
+deferred=0
+
+while IFS= read -r raw || [ -n "$raw" ]; do
+	# Sondaki CR (Windows satır sonu) ve baştaki/sondaki boşlukları temizle
+	line="${raw%$'\r'}"
+	line="${line#"${line%%[![:space:]]*}"}"
+	line="${line%"${line##*[![:space:]]}"}"
+
+	[ -z "$line" ] && continue
+	case "$line" in \#*) continue ;; esac
+
+	# @first-run: kurulum sonrası ilk oturum — burada çalıştırılmaz.
+	case "$line" in
+	"@first-run "*)
+		cmd="${line#@first-run }"
+		say "ilk oturum için işaretlendi: $cmd"
+		deferred=$((deferred + 1))
+		continue
+		;;
+	esac
+
+	# deox ile başlayan satır olduğu gibi çalıştırılır.
+	case "$line" in
+	deox\ *)
+		say "çalıştırılıyor: $line"
+		if run_limited sh -c "$line"; then
+			applied=$((applied + 1))
+		else
+			warn "başarısız: $line"
+			failed=$((failed + 1))
+		fi
+		;;
+	*)
+		say "kuruluyor: $line"
+		if run_limited deox -S "$line"; then
+			applied=$((applied + 1))
+		else
+			warn "kurulamadı: $line"
+			failed=$((failed + 1))
+		fi
+		;;
+	esac
+done < "$DX_FILE"
+
+say "özet: $applied uygulandı, $failed başarısız, $deferred ilk oturuma ertelendi"
+exit 0

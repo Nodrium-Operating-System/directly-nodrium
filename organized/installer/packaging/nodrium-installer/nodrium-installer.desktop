@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Nodrium OS Kur
+Name[tr]=Nodrium OS Kur
+GenericName=System Installer
+Comment=Nodrium OS kurulumunu başlat
+Exec=/usr/bin/nodrium-installer-launch
+Icon=nodrium-logo
+Terminal=false
+Type=Application
+Categories=System;
+StartupNotify=true

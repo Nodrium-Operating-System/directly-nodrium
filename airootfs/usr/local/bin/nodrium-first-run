@@ -1,0 +1,58 @@
+#!/bin/bash
+# nodrium-first-run — bir komutu yalnızca İLK KEZ çalıştırır.
+#
+# Kullanım:
+#   nodrium-first-run <komut> [argüman...]
+#
+# Nasıl çalışır
+# -------------
+# dx_pkg dosyasındaki "@first-run <komut>" satırları, kurulumdan sonra
+# ~/.config/autostart/nodrium-<ad>.desktop girdisi oluşturur. Bu girdinin
+# Exec satırı `nodrium-first-run <komut>` şeklindedir.
+#
+# İlk oturumda:
+#   1. Durum dosyası yoksa komut çalıştırılır.
+#   2. Durum dosyası yazılır ve otomatik başlatma girdisi SİLİNİR.
+# Sonraki oturumlarda hiçbir şey yapılmaz; kullanıcı uygulamayı isterse
+# menüden açar.
+#
+# Komut kurulu değilse sessizce çıkar ve girdiyi siler (her oturumda
+# boşuna denenmesin).
+
+set -u
+
+if [ "$#" -lt 1 ]; then
+	echo "kullanım: nodrium-first-run <komut> [argüman...]" >&2
+	exit 2
+fi
+
+command_name="$1"
+shift
+
+# Durum dosyası adı: komutun dosya adından türetilir (/usr/bin/hello -> hello).
+base="${command_name##*/}"
+state="$(printf '%s' "$base" | tr -c 'A-Za-z0-9_-' '_')"
+[ -n "$state" ] || state="first-run"
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nodrium/first-run"
+marker="$state_dir/$state"
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/nodrium-$state.desktop"
+
+# Zaten çalıştı → girdiyi temizle ve çık.
+if [ -e "$marker" ]; then
+	rm -f "$autostart"
+	exit 0
+fi
+
+# Komut yok → sessizce çık, girdiyi sil.
+if ! command -v "$command_name" >/dev/null 2>&1; then
+	rm -f "$autostart"
+	exit 0
+fi
+
+mkdir -p "$state_dir" 2>/dev/null || true
+: > "$marker" 2>/dev/null || true
+rm -f "$autostart"
+
+# Uygulamayı başlat (oturum açılışında arka planda çalışır).
+exec "$command_name" "$@"

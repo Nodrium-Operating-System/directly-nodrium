@@ -1,0 +1,14 @@
+NAME="Nodrium OS"
+PRETTY_NAME="Nodrium OS"
+ID=nodrium
+ID_LIKE=linux
+BUILD_ID=rolling
+VERSION_CODENAME=nodrium
+HOME_URL="https://nodrium-os.org"
+DOCUMENTATION_URL="https://wiki.nodrium-os.org"
+SUPPORT_URL="https://nodrium-os.org/support"
+BUG_REPORT_URL="https://github.com/nodrium-os/nodrium-os/issues"
+PRIVACY_POLICY_URL="https://nodrium-os.org/privacy"
+LOGO=nodrium-logo
+ANSI_COLOR="1;34"
+CPE_NAME="cpe:/o:nodrium-os:nodrium_os"

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+# Nodrium OS — ALHP kısmi güncelleme koruması
+#
+# NEDEN VAR?
+# ALHP depoları (core/extra-x86-64-vN) resmî depoların ÖNÜNDE tanımlıdır;
+# böylece paketler x86-64-vN için yeniden derlenmiş sürümlerden gelir.
+# Bunun bilinen riski şudur: resmî depo bir paketi günceller, ALHP'nin
+# yeniden derlemesi henüz yayınlanmamışsa pacman ALHP'deki ESKİ sürümü
+# kurar, diğer paketler ise resmîden yeni sürümle gelir. Sonuç: aynı anda
+# hem yeni hem eski sürümlerin bulunduğu KISMİ GÜNCELLEME (partial
+# upgrade) → birbirine bağımlı paketler çöker.
+#
+# NE YAPAR?
+# pacman işlemi başlamadan ÖNCE (PreTransaction kancası) çalışır; kurulu
+# her paket için ALHP sürümü ile resmî sürümü karşılaştırır. Resmî sürüm
+# daha yeniyse (yani ALHP geride kalmışsa) güncellemeyi DURDURUR ve
+# ALHP'nin senkron olmasını beklemeyi önerir.
+#
+# GEÇERSİZ KILMA (bilinçli risk):
+#   sudo NODRIUM_ALHP_GUARD=off pacman -Syu
+#   veya: sudo touch /etc/nodrium/alhp-guard.disabled
+#
+# TEST: NODRIUM_ALHP_ROOT ile sahte bir kök dizin gösterilebilir.
+# Çıkış kodu: 0 = devam, 1 = işlemi iptal et.
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+ROOT = Path(os.environ.get("NODRIUM_ALHP_ROOT", "/"))
+PACMAN_CONF = ROOT / "etc/pacman.conf"
+SYNC_DIR = ROOT / "var/lib/pacman/sync"
+LOCAL_DIR = ROOT / "var/lib/pacman/local"
+
+_ALHP_SECTION = re.compile(
+    r"(?m)^\s*\[((?:core|extra|multilib)-x86-64-v[234])\]\s*$"
+)
+_OFFICIAL_REPOS = ("core", "extra", "multilib")
+
+
+def warn(message: str) -> None:
+    print(f"[Nodrium] {message}", file=sys.stderr)
+
+
+def _parse_desc(text: str) -> tuple[str | None, str | None]:
+    """Bir .db/desc veya yerel desc dosyasından %NAME% ve %VERSION% okur.
+
+    Alan değerinden sonra boş satır gelir; boş satır değer sanılmamalıdır
+    (ilk değer tutulur, sonraki satırlar yok sayılır).
+    """
+    name = version = None
+    field = None
+    for line in text.splitlines():
+        if len(line) > 2 and line.startswith("%") and line.endswith("%"):
+            field = line[1:-1]
+            continue
+        value = line.strip()
+        if not value:
+            continue
+        if field == "NAME" and name is None:
+            name = value
+        elif field == "VERSION" and version is None:
+            version = value
+    return name, version
+
+
+def read_sync_db(path: Path) -> dict[str, str] | None:
+    """Senkron veritabanından {paket: sürüm} haritası üretir.
+
+    Okunamayan veritabanı None döndürür; çağıran taraf kontrolü atlar.
+    Bir okuma hatası yüzünden TÜM güncellemelerin bloklanması istenmez.
+    """
+    packages: dict[str, str] = {}
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive:
+                if not member.isfile() or not member.name.endswith("/desc"):
+                    continue
+                handle = archive.extractfile(member)
+                if handle is None:
+                    continue
+                name, version = _parse_desc(
+                    handle.read().decode("utf-8", "replace")
+                )
+                if name and version:
+                    packages[name] = version
+    except (OSError, tarfile.TarError) as exc:
+        warn(f"ALHP koruması: {path} okunamadı ({exc}); kontrol atlandı")
+        return None
+    return packages
+
+
+def installed_packages() -> dict[str, str]:
+    """Yerel pacman veritabanından kurulu paketleri okur."""
+    packages: dict[str, str] = {}
+    if not LOCAL_DIR.is_dir():
+        return packages
+    for entry in LOCAL_DIR.iterdir():
+        desc = entry / "desc"
+        try:
+            text = desc.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        name, version = _parse_desc(text)
+        if name:
+            packages[name] = version or ""
+    return packages
+
+
+def alhp_sections() -> list[str]:
+    try:
+        text = PACMAN_CONF.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _ALHP_SECTION.findall(text)
+
+
+def vercmp(left: str, right: str) -> int:
+    """pacman'ın kendi sürüm karşılaştırıcısı (vercmp)."""
+    try:
+        result = subprocess.run(
+            ["vercmp", left, right],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return int(result.stdout.strip() or "0")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def overridden() -> bool:
+    value = os.environ.get("NODRIUM_ALHP_GUARD", "").strip().lower()
+    if value in {"off", "0", "no", "false", "disable", "disabled"}:
+        return True
+    return (ROOT / "etc/nodrium/alhp-guard.disabled").exists()
+
+
+def main() -> int:
+    sections = alhp_sections()
+    if not sections:
+        return 0
+
+    official: dict[str, str] = {}
+    for repo in _OFFICIAL_REPOS:
+        path = SYNC_DIR / f"{repo}.db"
+        if path.exists():
+            data = read_sync_db(path)
+            if data:
+                official.update(data)
+
+    alhp: dict[str, str] = {}
+    for section in sections:
+        path = SYNC_DIR / f"{section}.db"
+        if path.exists():
+            data = read_sync_db(path)
+            if data:
+                alhp.update(data)
+
+    if not alhp or not official:
+        return 0
+
+    installed = installed_packages()
+    if not installed:
+        return 0
+
+    lagging: list[tuple[str, str, str]] = []
+    for name, local_version in installed.items():
+        alhp_version = alhp.get(name)
+        official_version = official.get(name)
+        if not alhp_version or not official_version:
+            continue
+        if alhp_version == official_version:
+            continue
+        if vercmp(official_version, alhp_version) > 0:
+            lagging.append((name, alhp_version, official_version))
+
+    if not lagging:
+        return 0
+
+    if overridden():
+        warn(
+            f"ALHP {len(lagging)} pakette resmî depoların gerisinde; "
+            "koruma kapatıldı (NODRIUM_ALHP_GUARD=off), devam ediliyor"
+        )
+        return 0
+
+    lagging.sort()
+    warn(f"ALHP deposu resmî depoların GERİSİNDE: {len(lagging)} paket.")
+    warn(
+        "ALHP resmî depoların önünde tanımlı olduğu için bu paketler ESKİ "
+        "sürümde kalır, diğerleri güncellenir."
+    )
+    warn("Bu tam olarak kısmi güncellemedir (partial upgrade) ve sistemi bozar.")
+    warn("Örnekler:")
+    for name, alhp_version, official_version in lagging[:15]:
+        warn(f"    {name}: ALHP {alhp_version} < resmî {official_version}")
+    if len(lagging) > 15:
+        warn(f"    … ve {len(lagging) - 15} paket daha")
+    warn("")
+    warn("Yapılması gereken: ALHP senkron olana kadar bekleyin (genellikle")
+    warn("birkaç saat), sonra tekrar `sudo pacman -Syu` çalıştırın.")
+    warn("Bilinçli olarak zorlamak için:")
+    warn("    sudo NODRIUM_ALHP_GUARD=off pacman -Syu")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

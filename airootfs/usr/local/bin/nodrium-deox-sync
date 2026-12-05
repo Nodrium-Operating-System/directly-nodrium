@@ -1,0 +1,47 @@
+#!/bin/bash
+# Nodrium OS — pacman -Syu sonrası DEOX paket güncellemesi
+#
+# pacman bir "Upgrade" işlemi yaptığında bu betik çalışır:
+#   1) Ekrana "deox güncelleniyor" yazar.
+#   2) DEOX kataloğundaki paketler güncellenir (deox -Syu).
+#
+# SIRA: Önce pacman tamamlanır, SONRA deox. deox -Syu, güncellediği paketleri
+# pacman -U ile kurar; pacman hedef veritabanı kilidini (db.lck) tutuyor
+# olabileceği için deox ARKA PLANDA başlatılır. Böylece iki süreç birbirini
+# beklemez, kullanıcı terminali de bloklanmaz.
+#
+# ÖZYİNELEME KORUMASI: deox -Syu -> pacman -U -> "Upgrade" işlemi -> bu
+# kanca yeniden tetiklenir. Kilit (fd 9, alt süreçlere miras kalır) iç içe
+# çağrıda bu betiği hemen sonlandırır.
+set -u
+
+LOCK_FILE=/run/lock/nodrium-deox-sync.lock
+LOG_FILE=/var/log/nodrium-deox-sync.log
+DB_LOCK=/var/lib/pacman/db.lck
+
+# 1) Özyineleme koruması.
+exec 9>"$LOCK_FILE" 2>/dev/null || true
+if ! flock -n 9; then
+    exit 0
+fi
+
+# 2) DEOX kurulu mu?
+if ! command -v deox >/dev/null 2>&1; then
+    exit 0
+fi
+
+echo "deox güncelleniyor..."
+
+# 3) Arka planda çalıştır: önce pacman'ın bitmesini bekle, sonra deox.
+#    Çıktı günlüğe yazılır; stdout/err kapatılır ki pacman kanca
+#    çalıştırıcısı bekleyip takılmasın.
+(
+    _waited=0
+    while [ -e "$DB_LOCK" ] && [ "$_waited" -lt 120 ]; do
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+    DEOX_ASSUME_YES=1 deox -Syu >>"$LOG_FILE" 2>&1
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

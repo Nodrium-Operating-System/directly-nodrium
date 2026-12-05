@@ -1,0 +1,36 @@
+# Build ciktilari
+out/
+
+# Buyuk yapi/VM ciktilari (ISO, qcow2, zip arsivleri)
+*.iso
+*.qcow2
+*.zip
+
+# Pacman cache (ana dizin)
+.iso-build/pacman-cache/
+
+# Nodrium cache (airootfs icindeki)
+airootfs/usr/share/nodrium/cache/
+airootfs/var/cache/
+
+# Kopyalanan uygulamalar
+nodrium-apps/
+
+# Docker
+Dockerfile
+.dockerignore
+
+# Gecici dosyalar
+*.log
+*.swp
+*.swo
+*~
+.DS_Store
+__pycache__/
+*.pyc
+
+# Paketleme artiklari (packaging/nodrium-installer)
+packaging/*/src/
+packaging/*/pkg/
+packaging/*/*.pkg.tar.zst
+packaging/*/*.pkg.tar.zst.sig

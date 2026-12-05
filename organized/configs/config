@@ -1,0 +1,5 @@
+EARLYHOOKS="udev"
+HOOKS="udev plymouth keymap consolefont archiso archiso_loop_mnt"
+LATEHOOKS="plymouth"
+CLEANUPHOOKS="udev"
+EMERGENCYHOOKS="plymouth"

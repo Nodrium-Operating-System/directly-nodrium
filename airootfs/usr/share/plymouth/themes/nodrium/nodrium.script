@@ -1,0 +1,139 @@
+# Nodrium OS - Plymouth script temasi (animasyonlu)
+# Arka plan koyu gri (#404040 -> #2e2e2e): ortada Nodrium yildizi, altinda
+# donen yay, en altta ABS Corp altbilgisi.
+#   * 48 noktalik halka; 8 noktalik turuncu yay basi saat yonunde gezer.
+#   * Logo nefes alir (opacity Cos ile 0.85..1.0).
+#   * Boot ilerledikce yay hizi artar (SetBootProgressFunction).
+#   * Durum metni halkanin altindadir (parola/mesaj).
+# Tum API'ler plymouth'un kendi ornek temasi (script.script) ile
+# dogrulanmistir; Math.Cos disinda onaylanmamiz fonksiyon kullanilmaz
+# (sin(a) = cos(a - pi/2) ile uretilir).
+
+# --- Renkler (Nodrium paleti; Image.Text dogrudan float alir) ---
+# BLUE   #2f6df6   ORANGE #ff6a1a   FG_SOFT #99a6b8
+
+# --- Arka plan (koyu gri) ---
+Window.SetBackgroundTopColor(0.251, 0.251, 0.251);     # #404040
+Window.SetBackgroundBottomColor(0.180, 0.180, 0.180);  # #2e2e2e
+
+center_x = Window.GetX() + Window.GetWidth()  / 2;
+center_y = Window.GetY() + Window.GetHeight() / 2;
+
+# --- Logo (ortada, 40px yukari) ---
+logo.image = Image("logo.png");
+if (logo.image) {
+  logo.sprite = Sprite(logo.image);
+  logo.sprite.SetX(center_x - logo.image.GetWidth()  / 2);
+  logo.sprite.SetY(center_y - logo.image.GetHeight() / 2 - 40);
+} else {
+  logo.sprite = Sprite();
+}
+
+# --- Donen yay ---
+# Halka logonun hemen altinda; her refresh'de ring.angle bir adim
+# ilerler -> turuncu yay basi halka boyunca gezer.
+arc_radius = 46;
+arc_count  = 48;
+arc_step   = 2 * 3.14159265 / arc_count;
+ring.angle = 0;
+ring.speed = 1;
+ring.cy    = center_y + 175;   # halkanin merkezi (logo alti, carpismaz)
+
+# Kapsayici: dots.b listesi ilk atamada otomatik olusur
+# (ornek temadaki dialog.bullet[...] ile ayni desen).
+dots.n = arc_count;
+
+for (i = 0; i < arc_count; i++) {
+  a = i * arc_step;
+  if (i < 8) {
+    # turuncu yay basi
+    dots.b[i].sprite = Sprite(Image.Text(".", 1.000, 0.416, 0.102));
+  } else {
+    # mavi halka
+    dots.b[i].sprite = Sprite(Image.Text(".", 0.184, 0.427, 0.965));
+  }
+  dots.b[i].sprite.SetX(center_x + arc_radius * Math.Cos(a));
+  # sin(a) = cos(a - pi/2)
+  dots.b[i].sprite.SetY(ring.cy + arc_radius * Math.Cos(a - 1.57079633));
+  dots.b[i].sprite.SetOpacity(0.9);
+}
+
+# --- Durum metni (halkanin altinda; parola/mesaj icin) ---
+status_sprite = Sprite();
+status_sprite.SetY(center_y + 235);
+status_sprite.SetOpacity(0);
+
+# --- Altbilgi (ekranin en altinda, ortada) ---
+# "ABS Corp Desteğiyle" - UTF-8 string; etiket eklavye/pango ile cizilir.
+footer_image = Image.Text("ABS Corp Desteğiyle", 0.55, 0.55, 0.55);
+footer_sprite = Sprite(footer_image);
+footer_sprite.SetX(center_x - footer_image.GetWidth() / 2);
+footer_sprite.SetY(Window.GetY() + Window.GetHeight() - 40);
+
+fun draw_status(txt) {
+  if (txt == "") {
+    status_sprite.SetOpacity(0);
+  } else {
+    # Koyu gri zeminde okunabilirlik icin acik metin
+    status_image = Image.Text(txt, 0.86, 0.88, 0.91);
+    status_sprite.SetImage(status_image);
+    status_sprite.SetX(center_x - status_image.GetWidth() / 2);
+    status_sprite.SetOpacity(1);
+  }
+}
+
+# --- Plymouth olaylari ---
+
+fun refresh_cb() {
+  ring.angle += arc_step * ring.speed;
+  for (i = 0; i < dots.n; i++) {
+    a = ring.angle + i * arc_step;
+    dots.b[i].sprite.SetX(center_x + arc_radius * Math.Cos(a));
+    dots.b[i].sprite.SetY(ring.cy + arc_radius * Math.Cos(a - 1.57079633));
+  }
+  # Logo nefesi: Cos(ring.angle) ile yayla senkron, 0.85..1.0
+  logo.sprite.SetOpacity(0.85 + 0.15 * (Math.Cos(ring.angle) + 1) / 2);
+}
+
+fun progress_cb(duration, progress) {
+  # Boot yuzdesi arttikca donus hizi 1x -> 3x
+  ring.speed = 1 + progress * 2;
+}
+
+fun message_cb(text) {
+  draw_status(text);
+}
+
+fun hide_cb(text) {
+  status_sprite.SetOpacity(0);
+}
+
+fun password_cb(prompt, bullets) {
+  pwd.shown = 1;
+  if (prompt != "") {
+    draw_status(prompt);
+  } else {
+    draw_status("Parola girin:");
+  }
+}
+
+fun normal_cb() {
+  if (pwd.shown == 1) {
+    pwd.shown = 0;
+    status_sprite.SetOpacity(0);
+  }
+}
+
+fun quit_cb() {
+  logo.sprite.SetOpacity(1);
+}
+
+pwd.shown = 0;
+
+Plymouth.SetRefreshFunction(refresh_cb);
+Plymouth.SetBootProgressFunction(progress_cb);
+Plymouth.SetDisplayMessageFunction(message_cb);
+Plymouth.SetHideMessageFunction(hide_cb);
+Plymouth.SetDisplayPasswordFunction(password_cb);
+Plymouth.SetDisplayNormalFunction(normal_cb);
+Plymouth.SetQuitFunction(quit_cb);

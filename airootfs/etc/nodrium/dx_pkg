@@ -1,0 +1,45 @@
+# dx_pkg — her derlemede uygulanacak DEOX paketleri
+#README NOW RİGHT NOW.txt OKU
+# Bu dosyaya yazılan satırlar HER DERLEMEDE uygulanır:
+#   1. Canlı ISO hazırlanırken  (customize_airootfs.sh → nodrium-dx-pkg)
+#   2. Kurulum bittikten sonra  (nodrium-installer → hedef chroot içinde)
+#
+# Böylece sisteme DEOX paketi eklemek için tek yapılacak şey buraya bir
+# satır yazmaktır; başka hiçbir dosyaya dokunmak gerekmez.
+#
+# Biçim
+# -----
+#   paket-adi            →  deox -S paket-adi
+#   deox <komut>         →  olduğu gibi çalıştırılır (örn. deox -Sw paket)
+#   @first-run <komut>   →  kurulumdan SONRA ilk oturumda bir kez açılır
+#                           (uygulama kurulu değilse atlanır)
+#   # ...                →  yorum
+#   (boş satır)          →  atlanır
+#
+# Kurallar
+# --------
+#   • Ağ yoksa veya paket bulunamazsa derleme DURMAZ; uyarı yazılır.
+#   • Aynı paket hem yerel depoda (nodrium-local) hem DEOX'ta varsa
+#     yerel depodaki sürüm kurulur, DEOX güncellemeyi sağlar.
+
+# --- Nodrium uygulamaları -------------------------------------------------
+# Kurulum sihirbazı DEOX'tan ÇEKİLMEZ: ISO'nun yerel deposunda (nodrium-local)
+# hazır gelir ve hem canlı ortama hem hedefe oradan kurulur. DEOX'taki kayıt
+# bozuk paket döndürdüğü için ("geçerli bir .pkg.tar.zst değil") satır kaldırıldı.
+cortab
+nodrium-ovener
+nodrium-webdock
+fileshot
+nodrium-alias-manager
+
+
+# --- HELLO UYGULAMASI -----------------------------------------------------
+# (boş alan — Hello uygulaması buraya gelecek)
+#
+# Hazır olduğunda yalnızca şu iki satır eklenecek:
+#
+#   hello
+#   @first-run hello
+#
+# İlk satır uygulamayı kurar, ikincisi kurulumdan sonraki ilk oturumda
+# bir kez açar. Kullanıcı daha sonra menüden istediği zaman açabilir.

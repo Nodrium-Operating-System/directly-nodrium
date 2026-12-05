@@ -1,0 +1,25 @@
+# Nodrium OS - Nodrium-Dark GTK2
+# Arc Dark tabanlı
+
+gtk-color-scheme = "bg_color:#0D1330\nfg_color:#EAEAEA\nbase_color:#05070F\ntext_color:#EAEAEA\nselected_bg_color:#1F3FD8\nselected_fg_color:#FFFFFF\ntooltip_bg_color:#0D1330\ntooltip_fg_color:#EAEAEA"
+
+style "nodrium-default" {
+  bg[NORMAL] = "#0D1330"
+  bg[PRELIGHT] = "#0A1A4A"
+  bg[ACTIVE] = "#0A1A4A"
+  bg[SELECTED] = "#1F3FD8"
+  fg[NORMAL] = "#EAEAEA"
+  fg[PRELIGHT] = "#FFFFFF"
+  fg[ACTIVE] = "#FFFFFF"
+  fg[SELECTED] = "#FFFFFF"
+  text[NORMAL] = "#EAEAEA"
+  text[SELECTED] = "#FFFFFF"
+  base[NORMAL] = "#05070F"
+  base[SELECTED] = "#1F3FD8"
+  GtkButton::inner-border = {2,2,2,2}
+  GtkButton::default-border = {0,0,0,0}
+  xthickness = 1
+  ythickness = 1
+}
+
+class "GtkWidget" style "nodrium-default"

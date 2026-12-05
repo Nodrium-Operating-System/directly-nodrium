@@ -1,0 +1,3228 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Nodrium OS Installer 2.0 — Arch Linux live ortamı, Python 3.10+, PyQt6.
+
+Import etmek, --help ve --check kurulum başlatmaz. Disk yazma işlemleri yalnızca
+GUI'deki ön kontrol + hedefe özel yazılı onaydan sonra yürütülür.
+Gerçek donanımda kullanmadan önce README_TR.md ve TEST_PLANI.md dosyalarını okuyun.
+"""
+from __future__ import annotations
+
+import argparse
+import codecs
+import contextlib
+import dataclasses
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import platform
+import queue
+import re
+import selectors
+import shlex
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+VERSION = "2.0.0"
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+MIN_ROOT = 32 * GIB
+MIN_RETAINED = 16 * GIB
+SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+BIOS_TYPE = "21686148-6449-6e6f-744e-656564454649"
+LINUX_TYPE = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+ROOT_TYPES = {LINUX_TYPE, "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"}
+FORBIDDEN_FS = {"crypto_LUKS", "LVM2_member", "linux_raid_member", "zfs_member", "bcache", "BitLocker"}
+MODES = {
+    "wipe": "Diski tamamen sil ve kur",
+    "free": "Ayrılmamış boş alana kur — yanına kurulum (dual boot)",
+    "partition": "Boş/hazır bölüme kur — yanına kurulum (dual boot)",
+}
+# Nodrium OS tek masaüstü olarak KDE Plasma ile gelir.
+# DE seçme/önerme katmanı kaldırıldı: daha önce DE seçici 10 masaüstü
+# sunuyordu ama burada yalnızca 2 tanesi tanımlıydı; "xfce", "gnome", "mate",
+# "cinnamon", "budgie", "i3wm", "openbox" veya "hyprland" seçildiğinde
+# DES[config.de] erişimi KeyError ile çöküyor ve kurulum preflight'ta
+# partition kontrollerinden sonra kesiliyordu.
+DES = {
+    "kde": {"name": "KDE Plasma", "ram": 4096, "desc": "Plasma masaüstü (ISO'da önceden indirildi)",
+            "packages": ("plasma-meta", "konsole", "dolphin", "kate", "ark", "sddm"), "dm": "sddm"},
+}
+DEFAULT_DE = "kde"
+
+# Tek dogruluk kaynagi: airootfs/etc/os-release ile birebir ayni icerik.
+OS_RELEASE = (
+    'NAME="Nodrium OS"\n'
+    'PRETTY_NAME="Nodrium OS"\n'
+    'ID=nodrium\n'
+    'ID_LIKE=arch\n'
+    'BUILD_ID=rolling\n'
+    'VERSION_CODENAME=nodrium\n'
+    'HOME_URL="https://nodrium-os.org"\n'
+    'DOCUMENTATION_URL="https://wiki.nodrium-os.org"\n'
+    'SUPPORT_URL="https://nodrium-os.org/support"\n'
+    'BUG_REPORT_URL="https://github.com/nodrium-os/nodrium-os/issues"\n'
+    'PRIVACY_POLICY_URL="https://nodrium-os.org/privacy"\n'
+    'LOGO=nodrium-logo\n'
+    'ANSI_COLOR="1;34"\n'
+    'CPE_NAME="cpe:/o:nodrium-os:nodrium_os"\n'
+)
+# Nodrium OS — CPU seviyesi (x86-64-v2/v3/v4) çekirdek seçimi
+# Kurulum canlı ortamda /lib/ld-linux-x86-64.so.2 --help çıktısının ilk
+# "supported" satırından seviyeyi algılar; ISO'nun işaretçisi varsa o esas alınır.
+CPU_LEVELS = ("v4", "v3", "v2")
+# ALHP imza anahtarı: ALHP paket .db/.pkg imzaları bu anahtarla atılır
+# (eski F3B607488DB35A47 = CachyOS anahtarıydı; imza eşleşmiyordu).
+ALHP_KEY = "BC3993A9EBDD40E5C242D72F0FE58E8D1B980E51"
+ALHP_MIRRORLIST = "Server = https://alhp.dev/$repo/os/$arch\n"
+# ISO'ya gömülü ALHP açık anahtarı (airootfs/usr/share/nodrium/alhp-key.asc).
+# Keyserver'a bağlı kalmadan hem canlı hem hedef keyring'e aktarılır; böylece
+# çevrimdışı kurulumda da ALHP imzaları doğrulanabilir.
+ALHP_KEY_FILE = "/usr/share/nodrium/alhp-key.asc"
+# Kurulu sistemde ALHP kısmi güncelleme koruması. ALHP depoları resmî
+# depoların önünde olduğu için, ALHP bir paketi henüz yeniden derlemediyse
+# pacman eski sürümü kurar ve sistem kısmi güncellemeye düşer. PreTransaction
+# kancası bunu engeller (AbortOnFail = Yes).
+ALHP_GUARD_FILES = (
+    ("/usr/local/bin/nodrium-alhp-guard",
+     "usr/local/bin/nodrium-alhp-guard", 0o755),
+    ("/usr/share/libalpm/hooks/40-nodrium-alhp-guard.hook",
+     "usr/share/libalpm/hooks/40-nodrium-alhp-guard.hook", 0o644),
+)
+
+
+def detect_cpu_level() -> str:
+    """ISO işaretçisi, yoksa glibc'nin desteklediği en yüksek x86-64 seviyesi."""
+    try:
+        level = Path("/etc/nodrium/cpu-level").read_text(errors="replace").strip().lower()
+    except OSError:
+        level = ""
+    if level in CPU_LEVELS:
+        return level
+    for ld in ("/lib/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"):
+        try:
+            out = subprocess.run([ld, "--help"], capture_output=True, text=True,
+                                 timeout=10, env={"PATH": SAFE_PATH, "LC_ALL": "C"}).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in out.splitlines():
+            match = re.search(r"\b(x86-64-v[234])\b\s+\(supported", line)
+            if match:
+                return match.group(1)[-2:]
+    return "v2"
+
+
+def os_release_text(level: str) -> str:
+    """os-release: PRETTY_NAME seviyeyi gösterir (Nodrium OS v3)."""
+    text = OS_RELEASE.replace('PRETTY_NAME="Nodrium OS"',
+                              f'PRETTY_NAME="Nodrium OS {level}"')
+    if "NODRIUM_CPU=" not in text:
+        text += f"NODRIUM_CPU=x86-64-{level}\n"
+    return text
+
+
+# Çekirdek: linux-zen. Kurulum sırasında ALHP x86-64-vN deposu
+# etkinleştirildiğinden pacstrap, linux-zen'i o seviyeye göre derlenmiş
+# halinden indirir (v2/v3/v4). scx_lavd KULLANILMAZ (karar: sched_ext
+# paketleri ISO'ya alınmadı).
+BASE_PACKAGES = (
+    "base", "linux-zen", "linux-firmware", "linux-zen-headers", "base-devel", "sudo",
+    "nano", "git", "networkmanager", "grub", "efibootmgr", "os-prober",
+    "dosfstools", "e2fsprogs", "mtools", "polkit", "bash-completion", "usbutils",
+    "pciutils", "noto-fonts", "noto-fonts-emoji", "zram-generator",
+    "chafa", "python-pillow", "webkit2gtk-4.1", "firefox",
+    "python-pyqt6", "python-pyqt6-webengine", "hicolor-icon-theme", "sddm",
+    # Cortab (Electron) uygulamasinin calisma bagimliliklari. cortab paketi
+    # yerel depodan (nodrium-local) kurulur; bu bagimliliklar olmadan pacman
+    # "missing dependency" hatasi verir, uygulama menusu bos kalir.
+    "gtk3", "libnotify", "nss", "libxss", "libxtst", "libsecret",
+    "at-spi2-core",
+    # fastfetch + ASCII art (Nodrium logosu) ve zsh + Powerlevel10k.
+    # NOT: zsh-theme-powerlevel10k resmi depolarda yoktur (AUR paketi); o
+    # asagida yerel depodan (nodrium-local) kurulur.
+    "fastfetch",
+    "zsh", "zsh-autosuggestions", "ttf-meslo-nerd",
+    # Plymouth: acilis sirasinda Nodrium logosunu gosterir. Tema dosyalari
+    # airootfs'ten hedefe kopyalanir (bkz. _configure_plymouth).
+    "plymouth",
+    # Nodrium OS kurulum sihirbazı (PyQt6). Yerel depodan kurulur; DEOX
+    # kataloğunda da yayımlanır, böylece güncelleme alabilir.
+    "nodrium-installer",
+)
+TOOLS_COMMON = (
+    "lsblk", "sfdisk", "blockdev", "udevadm", "findmnt", "mount", "umount",
+    "pacstrap", "arch-chroot", "genfstab", "pacman", "pacman-key", "blkid",
+    "mkfs.ext4", "e2fsck", "resize2fs", "dumpe2fs", "sync",
+)
+
+
+class InstallerError(RuntimeError):
+    pass
+
+
+class Cancelled(InstallerError):
+    pass
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    output: str
+
+
+class CommandError(InstallerError):
+    def __init__(self, argv: list[str], returncode: int, output: str):
+        self.argv = tuple(argv)
+        self.returncode = returncode
+        self.output = output
+        super().__init__(f"Komut başarısız (kod {returncode}): {shlex.join(argv)}\n{output[-6000:]}")
+
+
+def ram_mb() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def recommended_de(memory: int) -> str:
+    """Donanıma göre masaüstü ÖNERMEYİ artık yapmıyoruz.
+
+    Nodrium OS tek masaüstü olarak KDE Plasma ile gelir; DE seçme/önerme
+    katmanı kaldırıldı. Bu fonksiyon geriye uyum için duruyor ve her zaman
+    KDE döndürüyor (eskiden <1900 MB için "openbox", <3900 MB için "xfce"
+    döndürüyordu; bu iki değer DES sözlüğünde YOKTU ve kurulumu
+    KeyError ile çökertiyordu).
+    """
+    return DEFAULT_DE
+
+
+def human_size(value: int) -> str:
+    return f"{value / GIB:.1f} GiB" if value >= GIB else f"{value / MIB:.0f} MiB"
+
+
+def format_duration(seconds: int) -> str:
+    """Saniyeyi okunabilir süreye çevirir (ör. 1 sa 04 dk 12 sn)."""
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours} sa {minutes:02d} dk {secs:02d} sn"
+    if minutes:
+        return f"{minutes} dk {secs:02d} sn"
+    return f"{secs} sn"
+
+
+def align_up(value: int, alignment: int) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def bool_value(value) -> bool:
+    return value in (True, 1, "1", "true")
+
+
+def device_path(value: str) -> str:
+    # Yalnız lsblk/sfdisk tarafından bildirilen düz, gerçek çekirdek aygıt yolları.
+    if not re.fullmatch(r"/dev/[A-Za-z0-9_.+\-]+", value):
+        raise InstallerError(f"Desteklenmeyen aygıt yolu: {value!r}")
+    return value
+
+
+def detect_boot() -> str:
+    return "uefi" if Path("/sys/firmware/efi").is_dir() else "bios"
+
+
+def secure_boot_enabled() -> bool:
+    p = Path("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+    if not p.exists():
+        return False
+    data = p.read_bytes()
+    if len(data) < 5:
+        raise InstallerError("Secure Boot değişkeni okunamadı.")
+    return data[4] == 1
+
+
+class CommandRunner:
+    """Kabuksuz, süreç gruplu, süre/iptal denetimli komut çalıştırıcısı.
+
+    stdin ve parolalar komut satırına/günlüğe yazılmaz. Kritik disk komutları
+    interruptible=False, timeout=None ile çalışır; iptal bir sonraki sınırdadır.
+    """
+    def __init__(self, log: Callable[[str], None] = lambda _: None,
+                 cancel: Optional[threading.Event] = None):
+        self.log = log
+        self.cancel = cancel if cancel is not None else threading.Event()
+        self._secrets: list[str] = []
+
+    def add_secret(self, value: str):
+        if value and value not in self._secrets:
+            self._secrets.append(value)
+
+    def redact(self, text: str) -> str:
+        for secret in self._secrets:
+            text = text.replace(secret, "[PAROLA GİZLENDİ]")
+        return text
+
+    def check_cancel(self):
+        if self.cancel.is_set():
+            raise Cancelled("İptal istendi. Hedef disk otomatik olarak eski hâline döndürülmez.")
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+    def run(self, argv, *, input_text: Optional[str] = None,
+            allowed=(0,), timeout: Optional[float] = 300,
+            interruptible: bool = True, ignore_cancel: bool = False,
+            stream: bool = False, quiet: bool = False) -> CommandResult:
+        if isinstance(argv, (str, bytes)) or not argv:
+            raise TypeError("Komut bir argüman listesi olmalıdır; shell metni kabul edilmez.")
+        argv = [os.fspath(x) for x in argv]
+        if any("\x00" in x for x in argv):
+            raise ValueError("Komutta NUL karakteri olamaz.")
+        if not ignore_cancel:
+            self.check_cancel()
+        if not quiet:
+            self.log(self.redact("$ " + shlex.join(argv)))
+        env = {"PATH": SAFE_PATH, "HOME": "/root", "LANG": "C", "LC_ALL": "C",
+               "TERM": "dumb", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": ""}
+        # memfd: stdin verisi diskte bir script/parola dosyası olarak tutulmaz.
+        stdin_file = None
+        proc = None
+        sel = selectors.DefaultSelector()
+        chunks: deque[bytes] = deque()
+        size = 0
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
+        try:
+            if input_text is not None:
+                if not hasattr(os, "memfd_create"):
+                    raise InstallerError("Bu Linux/Python sürümünde güvenli bellek stdin'i (memfd) yok.")
+                fd = os.memfd_create("nodrium-stdin", os.MFD_CLOEXEC)
+                stdin_file = os.fdopen(fd, "w+b")
+                stdin_file.write(input_text.encode("utf-8"))
+                stdin_file.seek(0)
+            proc = subprocess.Popen(
+                argv, stdin=stdin_file if stdin_file else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd="/", env=env, shell=False, start_new_session=True,
+            )
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            start = time.monotonic()
+            while sel.get_map():
+                if not ignore_cancel and interruptible and self.cancel.is_set():
+                    self._terminate(proc)
+                    raise Cancelled("İşlem kullanıcı isteğiyle durduruldu.")
+                if timeout is not None and time.monotonic() - start > timeout:
+                    self._terminate(proc)
+                    raise InstallerError(f"Komut zaman aşımına uğradı: {shlex.join(argv)}")
+                for key, _ in sel.select(0.15):
+                    block = os.read(key.fd, 65536)
+                    if not block:
+                        sel.unregister(key.fileobj)
+                        continue
+                    chunks.append(block)
+                    size += len(block)
+                    while size > 4 * 1024 * 1024 and len(chunks) > 1:
+                        size -= len(chunks.popleft())
+                    if stream:
+                        pending += decoder.decode(block).replace("\r", "\n")
+                        lines = pending.split("\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            if line:
+                                self.log(self.redact(line))
+            # stdout erken kapansa da süreç bitene kadar iptal/süre kontrolü sürer.
+            while proc.poll() is None:
+                if not ignore_cancel and interruptible and self.cancel.is_set():
+                    self._terminate(proc)
+                    raise Cancelled("İşlem kullanıcı isteğiyle durduruldu.")
+                if timeout is not None and time.monotonic() - start > timeout:
+                    self._terminate(proc)
+                    raise InstallerError(f"Komut zaman aşımına uğradı: {shlex.join(argv)}")
+                time.sleep(0.05)
+            if stream and pending:
+                self.log(self.redact(pending + decoder.decode(b"", final=True)))
+            result = CommandResult(proc.returncode, self.redact(b"".join(chunks).decode("utf-8", "replace")))
+            if result.returncode not in allowed:
+                raise CommandError(argv, result.returncode, result.output)
+            if not ignore_cancel:
+                self.check_cancel()
+            return result
+        except OSError as exc:
+            raise InstallerError(f"Komut başlatılamadı: {shlex.join(argv)} — {exc}") from exc
+        finally:
+            sel.close()
+            if proc is not None:
+                if proc.poll() is None:
+                    self._terminate(proc)
+                if proc.stdout:
+                    proc.stdout.close()
+            if stdin_file:
+                stdin_file.close()
+
+
+@dataclass(frozen=True)
+class BlockNode:
+    path: str
+    kind: str
+    size: int
+    major_minor: str
+    fstype: str = ""
+    fsver: str = ""
+    fsuuid: str = ""
+    partuuid: str = ""
+    parttype: str = ""
+    pttype: str = ""
+    mounts: tuple[str, ...] = ()
+    holders: tuple[str, ...] = ()
+    ro: bool = False
+    children: tuple[BlockNode, ...] = ()
+    model: str = ""
+    serial: str = ""
+    wwn: str = ""
+    logical_sector: int = 512
+    removable: bool = False
+    diskseq: str = ""
+
+    def walk(self):
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+    @property
+    def partitions(self) -> tuple[BlockNode, ...]:
+        return tuple(x for x in self.children if x.kind == "part")
+
+    @property
+    def identity(self) -> tuple:
+        return (self.path, self.major_minor, self.size, self.logical_sector,
+                self.model, self.serial, self.wwn, self.diskseq)
+
+    @property
+    def filesystem_signature(self) -> tuple:
+        return tuple(sorted((x.path, x.kind, x.size, x.major_minor, x.fstype,
+                             x.fsuuid, x.partuuid, x.parttype) for x in self.walk()))
+
+    def unavailable_reasons(self) -> list[str]:
+        reasons = []
+        for x in self.walk():
+            if x.ro:
+                reasons.append(f"{x.path}: salt okunur")
+            if x.mounts:
+                reasons.append(f"{x.path}: kullanımda ({', '.join(x.mounts)})")
+            if x.holders or x.kind not in {"disk", "part"}:
+                reasons.append(f"{x.path}: bağlı sanal/RAID/LVM aygıtı var")
+            if x.fstype in FORBIDDEN_FS:
+                reasons.append(f"{x.path}: {x.fstype} desteklenmiyor")
+        return reasons
+
+
+@dataclass(frozen=True)
+class TablePart:
+    node: str
+    start: int
+    size: int
+    type: str
+    uuid: str
+    name: str = ""
+    attrs: str = ""
+
+    @property
+    def end(self):
+        return self.start + self.size - 1
+
+    @property
+    def number(self) -> int:
+        match = re.search(r"(\d+)$", self.node)
+        if not match:
+            raise InstallerError("Bölüm numarası çözülemedi.")
+        return int(match.group(1))
+
+
+@dataclass(frozen=True)
+class PartitionTable:
+    label: str
+    id: str
+    sector_size: int
+    first_lba: int
+    last_lba: int
+    parts: tuple[TablePart, ...]
+
+    @classmethod
+    def from_json(cls, text: str) -> PartitionTable:
+        try:
+            raw = json.loads(text)["partitiontable"]
+            if raw.get("unit") != "sectors":
+                raise ValueError("sektör birimi bekleniyordu")
+            parts = tuple(TablePart(device_path(p["node"]), int(p["start"]), int(p["size"]),
+                                    str(p.get("type", "")).lower(), str(p.get("uuid", "")).lower(),
+                                    str(p.get("name", "")), str(p.get("attrs", "")))
+                          for p in raw.get("partitions", []))
+            return cls(raw["label"], str(raw.get("id", "")).lower(), int(raw.get("sectorsize", 512)),
+                       int(raw.get("firstlba", 0)), int(raw.get("lastlba", 0)), parts)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InstallerError(f"sfdisk JSON çıktısı geçersiz: {exc}") from exc
+
+    @property
+    def signature(self) -> tuple:
+        return (self.label, self.id, self.sector_size, self.first_lba, self.last_lba,
+                tuple(sorted((p.node, p.start, p.size, p.type, p.uuid, p.name, p.attrs) for p in self.parts)))
+
+    def get(self, node: str) -> TablePart:
+        matches = [p for p in self.parts if p.node == node]
+        if len(matches) != 1:
+            raise InstallerError(f"Bölüm seçilen diskin tablosunda bulunamadı: {node}")
+        return matches[0]
+
+    def validate_gpt(self, disk: BlockNode):
+        if self.label != "gpt":
+            raise InstallerError("Yanına kurulum için GPT gerekli. MBR/hibrit diskler otomatik dönüştürülmez.")
+        if self.sector_size != disk.logical_sector or self.sector_size not in {512, 4096}:
+            raise InstallerError("Mantıksal sektör boyutu uyuşmuyor veya desteklenmiyor.")
+        if not self.id or self.first_lba <= 0 or self.last_lba <= self.first_lba:
+            raise InstallerError("GPT sınırları/kimliği geçersiz.")
+        if self.last_lba >= disk.size // self.sector_size:
+            raise InstallerError("GPT diskin fiziksel boyutunu aşıyor.")
+        previous_end = self.first_lba - 1
+        seen = set()
+        for p in sorted(self.parts, key=lambda x: x.start):
+            if p.size <= 0 or p.start <= previous_end or p.end > self.last_lba:
+                raise InstallerError("Çakışan veya sınır dışı GPT bölümleri var.")
+            if not p.uuid or p.uuid in seen:
+                raise InstallerError("Eksik/tekrarlanan bölüm UUID'si var.")
+            seen.add(p.uuid)
+            previous_end = p.end
+        nodes = {p.node for p in self.parts}
+        if nodes != {p.path for p in disk.partitions}:
+            raise InstallerError("Çekirdek bölüm listesi ile GPT uyuşmuyor; yeniden başlatıp tekrar deneyin.")
+        for part in disk.partitions:
+            p = self.get(part.path)
+            if part.size != p.size * self.sector_size or part.partuuid.lower() != p.uuid or part.parttype.lower() != p.type:
+                raise InstallerError(f"Bölüm kimliği/boyutu uyuşmuyor: {part.path}")
+
+    def free_extents(self) -> list[tuple[int, int]]:
+        alignment = MIB // self.sector_size
+        gaps = []
+        cursor = self.first_lba
+        for part in sorted(self.parts, key=lambda p: p.start):
+            start = align_up(cursor, alignment)
+            end_exclusive = (part.start // alignment) * alignment
+            if end_exclusive > start:
+                gaps.append((start, end_exclusive - start))
+            cursor = part.end + 1
+        start = align_up(cursor, alignment)
+        end_exclusive = ((self.last_lba + 1) // alignment) * alignment
+        if end_exclusive > start:
+            gaps.append((start, end_exclusive - start))
+        return gaps
+
+
+class Inspector:
+    COLUMNS = "NAME,PATH,KNAME,TYPE,SIZE,FSTYPE,FSVER,MOUNTPOINTS,MODEL,SERIAL,WWN,RO,RM,PTTYPE,PARTTYPE,PARTUUID,UUID,MAJ:MIN,LOG-SEC"
+
+    def __init__(self, runner: CommandRunner):
+        self.runner = runner
+
+    def scan(self) -> list[BlockNode]:
+        out = self.runner.run(["lsblk", "--json", "--bytes", "--paths", "--output", self.COLUMNS], quiet=True).output
+        try:
+            rows = json.loads(out)["blockdevices"]
+            nodes = [self._node(r) for r in rows if r.get("type") == "disk"]
+            # SUZGEÇ: lsblk "disk" tipinde olsa bile kurulum hedefi olamayan
+            # aygitlar elenir.
+            #   fd*    -> /dev/fd0: canli ISO'nun dosya tanitici aygiti.
+            #             lsblk'de "disk" gorunur, 0 bayt boyutludur; kurulum
+            #             hedefi olarak secilirse yazma hatalari verir.
+            #   loop*  -> ISO'nun loop aygiti.
+            #   ram/zram -> yalnizca bellek.
+            # Ayrica sifir boyutlu ve salt-okunur aygitlar elenir; hicbiri
+            # uzerine kurulum yapilamaz.
+            return [n for n in nodes
+                    if not re.match(r"^(ram|zram|loop|fd)", Path(n.path).name)
+                    and n.size > 0
+                    and not n.ro]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise InstallerError(f"Diskler okunamadı: {exc}") from exc
+
+    def _node(self, row: dict) -> BlockNode:
+        path = device_path(row.get("path") or row["name"])
+        mm = str(row.get("maj:min", ""))
+        holders: tuple[str, ...] = ()
+        diskseq = ""
+        try:
+            holder_dir = Path("/sys/dev/block") / mm / "holders"
+            if holder_dir.is_dir():
+                holders = tuple(sorted(x.name for x in holder_dir.iterdir()))
+            seq = Path("/sys/dev/block") / mm / "diskseq"
+            if seq.is_file():
+                diskseq = seq.read_text().strip()
+        except OSError as exc:
+            raise InstallerError(f"Aygıt kullanım bilgisi okunamadı: {path}: {exc}") from exc
+        mounts = row.get("mountpoints") or []
+        if isinstance(mounts, str):
+            mounts = [mounts]
+        return BlockNode(
+            path=path, kind=str(row["type"]), size=int(row.get("size") or 0), major_minor=mm,
+            fstype=str(row.get("fstype") or ""), fsver=str(row.get("fsver") or ""),
+            fsuuid=str(row.get("uuid") or ""), partuuid=str(row.get("partuuid") or "").lower(),
+            parttype=str(row.get("parttype") or "").lower(), pttype=str(row.get("pttype") or ""),
+            mounts=tuple(str(x) for x in mounts if x), holders=holders, ro=bool_value(row.get("ro")),
+            children=tuple(self._node(x) for x in row.get("children", [])),
+            model=str(row.get("model") or "").strip(), serial=str(row.get("serial") or "").strip(),
+            wwn=str(row.get("wwn") or "").strip(), logical_sector=int(row.get("log-sec") or 512),
+            removable=bool_value(row.get("rm")), diskseq=diskseq,
+        )
+
+    def disk(self, path: str) -> BlockNode:
+        matches = [d for d in self.scan() if d.path == path]
+        if len(matches) != 1:
+            raise InstallerError("Seçilen fiziksel disk bulunamadı. Varsayılan diske geçilmez.")
+        disk = matches[0]
+        self.check_node(disk)
+        return disk
+
+    @staticmethod
+    def check_node(node: BlockNode):
+        device_path(node.path)
+        info = os.lstat(node.path)
+        if not stat.S_ISBLK(info.st_mode):
+            raise InstallerError(f"Gerçek blok aygıtı değil: {node.path}")
+        mm = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+        if mm != node.major_minor:
+            raise InstallerError(f"Aygıt kimliği değişmiş: {node.path}")
+
+    def table(self, disk: BlockNode) -> Optional[PartitionTable]:
+        result = self.runner.run(["sfdisk", "--json", disk.path], allowed=(0, 1), quiet=True)
+        if result.returncode != 0:
+            if disk.pttype or disk.partitions:
+                raise InstallerError("Mevcut bölüm tablosu okunamadı; işleme devam edilmiyor.\n" + result.output)
+            return None
+        return PartitionTable.from_json(result.output)
+
+    @staticmethod
+    def check_protective_mbr(path: str):
+        with open(path, "rb", buffering=0) as f:
+            data = f.read(512)
+        if len(data) != 512 or data[510:512] != b"\x55\xaa":
+            raise InstallerError("GPT koruyucu MBR imzası geçersiz.")
+        types = [data[446 + i * 16 + 4] for i in range(4)]
+        if types.count(0xEE) != 1 or any(x not in (0, 0xEE) for x in types):
+            raise InstallerError("Hibrit/standart dışı MBR algılandı; yanına kurulum engellendi.")
+
+    def mount_at(self, path: Path, *, ignore_cancel=False) -> Optional[dict]:
+        result = self.runner.run(["findmnt", "--json", "--mountpoint", str(path), "--output", "TARGET,SOURCE,MAJ:MIN,FSTYPE,OPTIONS"],
+                                 allowed=(0, 1), quiet=True, ignore_cancel=ignore_cancel)
+        if result.returncode == 1:
+            return None
+        try:
+            rows = json.loads(result.output)["filesystems"]
+            if len(rows) != 1 or rows[0]["target"] != str(path):
+                raise ValueError("bağlama noktası belirsiz")
+            return rows[0]
+        except (KeyError, ValueError, TypeError) as exc:
+            raise InstallerError(f"Bağlama doğrulanamadı: {path}: {exc}") from exc
+
+    def mounts_under(self, path: Path) -> list[str]:
+        result = self.runner.run(["findmnt", "--json", "--submounts", "--mountpoint", str(path), "--output", "TARGET"],
+                                 allowed=(0, 1), quiet=True, ignore_cancel=True)
+        if result.returncode == 1:
+            return []
+        found = []
+        def walk(rows):
+            for row in rows:
+                target = row["target"]
+                if target != str(path) and not target.startswith(str(path) + "/"):
+                    raise InstallerError("Temizleme listesinde oturuma ait olmayan bağlama bulundu.")
+                found.append(target)
+                walk(row.get("children", []))
+        try:
+            walk(json.loads(result.output)["filesystems"])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise InstallerError(f"Bağlama listesi okunamadı: {exc}") from exc
+        return sorted(set(found), key=lambda x: (x.count("/"), len(x)), reverse=True)
+
+
+@dataclass(frozen=True)
+class InstallConfig:
+    disk: str
+    disk_identity: tuple
+    mode: str
+    username: str
+    hostname: str
+    password: str = field(repr=False, compare=False)
+    de: str = DEFAULT_DE
+    root_partition: str = ""
+    boot_partition: str = ""
+    root_size_gib: int = 40  # yeni Linux alanı; 0 yalnız free modunda tüm boş alan
+    locale: str = "tr_TR.UTF-8"
+    timezone: str = "Europe/Istanbul"
+    keyboard: str = "trq"
+
+    def validate(self):
+        device_path(self.disk)
+        if not self.disk_identity:
+            raise InstallerError("Disk seçimi/kimliği eksik.")
+        if self.mode not in MODES or self.de not in DES:
+            raise InstallerError("Geçersiz kurulum modu/masaüstü.")
+        if self.mode == "partition":
+            if not self.root_partition or not self.boot_partition:
+                raise InstallerError("Partition modunda root ve boot bölümü seçimi zorunludur.")
+        if self.mode == "free":
+            if not self.boot_partition:
+                raise InstallerError("Boş alan modunda mevcut EFI/BIOS açılış bölümü seçilmelidir.")
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", self.username):
+            raise InstallerError("Kullanıcı adı en fazla 32 karakter; küçük harf, rakam, _ veya - olmalıdır.")
+        if self.username in {"root", "nobody", "daemon", "bin", "dbus", "mail", "ftp", "http", "uuidd", "polkitd", "avahi", "cups", "git", "sddm", "gdm", "lightdm", "systemd-network", "systemd-resolve", "tss"} or self.username.startswith("systemd-"):
+            raise InstallerError("Bu kullanıcı adı sistem hesapları için ayrılmıştır.")
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", self.hostname):
+            raise InstallerError("Bilgisayar adı: 1–63 küçük harf/rakam/tire; başı ve sonu tire olamaz.")
+        if not 3 <= len(self.password) <= 256 or len(self.password.encode("utf-8")) > 1024:
+            raise InstallerError("Parola en az 3, en fazla 256 karakter olmalıdır.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.password):
+            raise InstallerError("Parola satır sonu veya kontrol karakteri içeremez.")
+        if self.locale not in {"tr_TR.UTF-8", "en_US.UTF-8"} or self.timezone not in {"Europe/Istanbul", "UTC"} or self.keyboard not in {"trq", "us"}:
+            raise InstallerError("Geçersiz dil/saat dilimi/klavye seçimi.")
+        if not isinstance(self.root_size_gib, int) or self.root_size_gib < 0:
+            raise InstallerError("Yeni Linux alanı geçersiz.")
+
+
+@dataclass(frozen=True)
+class NewPart:
+    start: int
+    size: int
+    type: str
+    uuid: str
+    name: str
+
+    def sfdisk_line(self) -> str:
+        return f'start={self.start}, size={self.size}, type={self.type}, uuid={self.uuid}, name="{self.name}"\n'
+
+
+@dataclass(frozen=True)
+class Plan:
+    config: InstallConfig
+    disk: BlockNode
+    before: Optional[PartitionTable]
+    boot_mode: str
+    root: NewPart
+    boot: NewPart
+    root_existing: str
+    boot_existing: str
+    shrink_source: str = ""
+    shrink_to_sectors: int = 0
+    new_table_id: str = ""
+    first_lba: int = 0
+    last_lba: int = 0
+    root_fsuuid: str = ""
+    boot_volume_id: str = ""
+    bootloader_id: str = ""
+    packages: tuple[str, ...] = ()
+    root_format: bool = False
+
+    @property
+    def confirmation(self):
+        if self.config.mode == "wipe":
+            return f"SIL {self.disk.path}"
+        if self.config.mode == "partition":
+            return f"SIL {self.root_existing}"
+        if self.config.mode == "shrink":
+            return f"KUCULT {self.shrink_source}"
+        return f"KUR {self.disk.path}"
+
+    def public(self) -> dict:
+        # dataclasses.asdict(config) KULLANILMAZ: parola dışarı çıkmamalıdır.
+        return {
+            "version": VERSION, "disk": self.disk.path, "disk_identity": list(self.disk.identity),
+            "mode": self.config.mode, "boot_mode": self.boot_mode,
+            "username": self.config.username, "hostname": self.config.hostname, "de": self.config.de,
+            "locale": self.config.locale, "timezone": self.config.timezone, "keyboard": self.config.keyboard,
+            "root": dataclasses.asdict(self.root), "boot": dataclasses.asdict(self.boot),
+            "root_existing": self.root_existing, "boot_existing": self.boot_existing,
+            "shrink_source": self.shrink_source, "shrink_to_sectors": self.shrink_to_sectors,
+            "root_fsuuid": self.root_fsuuid, "bootloader_id": self.bootloader_id,
+            "packages": list(self.packages),
+        }
+
+    def summary(self) -> str:
+        c = self.config
+        sector = self.disk.logical_sector
+        rows = [
+            "KURULUM PLANI — henüz hedef disk değiştirilmedi",
+            "", f"Disk: {self.disk.path}   {human_size(self.disk.size)}",
+            f"Model: {self.disk.model or '—'}", f"Seri / WWN: {self.disk.serial or self.disk.wwn or 'bildirilmedi'}",
+            f"Mod: {MODES[c.mode]}", f"Önyükleme: {self.boot_mode.upper()} / GPT",
+            f"Yeni Linux kökü: {human_size(self.root.size * sector)} — ext4",
+            f"Kök konumu: başlangıç sektör {self.root.start}, sektör sayısı {self.root.size}",
+            f"Kök bölüm UUID: {self.root.uuid}",
+        ]
+        if c.mode == "wipe":
+            rows += ["", "UYARI: Seçilen diskteki TÜM bölümler ve veriler silinecek.", "Yeni bölüm tablosu ve yeni açılış bölümü oluşturulacak."]
+        elif c.mode == "partition":
+            rows += ["", f"UYARI: {self.root_existing} üzerindeki TÜM veriler silinecek.", "Diğer bölümlerin sınırları ve dosya sistemleri korunacak."]
+        elif c.mode == "shrink":
+            rows += ["", f"UYARI: {self.shrink_source} çevrimdışı ext4 küçültmesine alınacak.",
+                     f"Mevcut bölümün kalan boyutu: {human_size(self.shrink_to_sectors * sector)}",
+                     "Dosya sistemi kontrolünden sonra önce ext4, sonra bölüm sınırı küçültülecek.",
+                     "Elektrik kesilmesi/donanım arızası veri kaybına neden olabilir; tam yedek gerekli."]
+        else:
+            rows += ["", "Yalnızca ayrılmamış boş alanda yeni Linux bölümü oluşturulacak.", "Mevcut bölümler küçültülmeyecek veya formatlanmayacak."]
+        if self.boot_existing:
+            rows += [f"Korunacak açılış bölümü: {self.boot_existing} (FORMATLANMAZ)"]
+        if self.boot_mode == "uefi":
+            rows += [f"Yeni EFI dizini / firmware girdisi: {self.bootloader_id}", "Secure Boot kapalı olmalıdır; mevcut diğer EFI dizinleri korunur."]
+        else:
+            rows += ["BIOS: GRUB seçilen diskin açılış kodunu güncelleyecek."]
+        rows += ["", f"Masaüstü: {DES[c.de]['name']}", f"Kullanıcı: {c.username} (parolalı sudo)",
+                 f"Bilgisayar adı: {c.hostname}", f"Dil / saat / klavye: {c.locale} / {c.timezone} / {c.keyboard}",
+                 "Root parolayla oturum açmaya kapalı; yönetim sudo ile yapılır.",
+                 ("Mevcut işletim sistemleri GRUB menüsüne otomatik eklenir (os-prober); dosyalarına dokunulmaz."
+                  if c.mode != "wipe" else
+                  "Bu modda başka işletim sistemi aranmaz (disk tamamen silinir)."),
+                 "", f"Kurulumdan önce yazılacak onay: {self.confirmation}"]
+        return "\n".join(rows)
+
+
+def build_plan(c: InstallConfig, disk: BlockNode, table: Optional[PartitionTable], boot_mode: str) -> Plan:
+    c.validate()
+    if c.disk != disk.path or tuple(c.disk_identity) != disk.identity:
+        raise InstallerError("Disk kimliği seçimden sonra değişti. Yeniden tarayın.")
+    reasons = disk.unavailable_reasons()
+    if reasons:
+        raise InstallerError("Hedef disk güvenli durumda değil:\n" + "\n".join(reasons))
+    if disk.kind != "disk" or disk.logical_sector not in {512, 4096}:
+        raise InstallerError("Yalnız 512/4096 bayt sektörlü normal fiziksel/sanal diskler desteklenir.")
+    if boot_mode not in {"uefi", "bios"}:
+        raise InstallerError("Önyükleme modu bilinmiyor.")
+    sector = disk.logical_sector
+    alignment = MIB // sector
+    new_uuid = lambda: str(uuid.uuid4())
+    root_uuid, boot_uuid = new_uuid(), new_uuid()
+    root_existing = boot_existing = shrink_source = ""
+    root_format = False
+    shrink_to = 0
+    table_id = ""
+    first_lba = last_lba = 0
+    if c.mode == "wipe":
+        entry_sectors = math.ceil(128 * 128 / sector)
+        first_lba = 2 + entry_sectors
+        last_lba = disk.size // sector - entry_sectors - 2
+        boot_start = align_up(first_lba, alignment)
+        boot_size = (512 * MIB if boot_mode == "uefi" else 2 * MIB) // sector
+        boot = NewPart(boot_start, boot_size, ESP_TYPE if boot_mode == "uefi" else BIOS_TYPE, boot_uuid, "Nodrium boot")
+        root_start = align_up(boot.start + boot.size, alignment)
+        root_end = ((last_lba + 1) // alignment) * alignment
+        root = NewPart(root_start, root_end - root_start, LINUX_TYPE, root_uuid, "Nodrium root")
+        table_id = new_uuid()
+    else:
+        if table is None:
+            raise InstallerError("Yanına kurulum için mevcut GPT tablo ve açılış bölümü gerekli.")
+        table.validate_gpt(disk)
+        first_lba, last_lba = table.first_lba, table.last_lba
+        bp = table.get(c.boot_partition)
+        boot_node = next((p for p in disk.partitions if p.path == bp.node), None)
+        required_type = ESP_TYPE if boot_mode == "uefi" else BIOS_TYPE
+        if boot_mode == "uefi" and bp.type != ESP_TYPE:
+            raise InstallerError("UEFI modunda EFI System Partition (ESP) bölümü gerekli.")
+        if boot_mode == "bios" and bp.type not in (BIOS_TYPE, ESP_TYPE):
+            raise InstallerError("BIOS modunda BIOS boot veya EFI System Partition bölümü gerekli.")
+        if boot_node is None:
+            raise InstallerError("Seçilen boot bölümü bulunamadı.")
+        if boot_mode == "uefi" and (boot_node.fstype != "vfat" or bp.size * sector < 96 * MIB or not boot_node.fsuuid):
+            raise InstallerError("Mevcut ESP: en az 96 MiB, okunabilir FAT ve geçerli UUID gerekli.")
+        if boot_mode == "bios" and bp.type == BIOS_TYPE and (bp.size * sector < MIB or boot_node.fstype):
+            raise InstallerError("BIOS+GPT için en az 1 MiB, dosya sistemi olmayan BIOS boot bölümü gerekli.")
+        boot = NewPart(bp.start, bp.size, bp.type, bp.uuid, bp.name)
+        boot_existing = bp.node
+        if c.mode == "free":
+            gaps = table.free_extents()
+            if not gaps:
+                raise InstallerError("Ayrılmamış boş alan yok. NTFS/Btrfs/XFS bölümlerini bu araç küçültmez.")
+            start, available = max(gaps, key=lambda x: x[1])
+            size = available if c.root_size_gib == 0 else c.root_size_gib * GIB // sector
+            if size > available:
+                raise InstallerError(f"En büyük boş alan {human_size(available * sector)}; istenen alan sığmıyor.")
+            root = NewPart(start, size, LINUX_TYPE, root_uuid, "Nodrium root")
+        else:
+            rp = table.get(c.root_partition)
+            node = next((p for p in disk.partitions if p.path == rp.node), None)
+            if node is None or rp.node == bp.node or rp.type not in ROOT_TYPES:
+                raise InstallerError("Ayrı bir Linux veri/kök bölümü seçmelisiniz; ESP/MSR/kurtarma bölümü kullanılamaz.")
+            if c.mode == "partition":
+                if node.fstype not in {"", "ext4", "btrfs", "xfs", "ntfs"}:
+                    raise InstallerError("Hazır bölüm modunda ext4, btrfs, xfs veya ntfs bölümü kabul edilir.")
+                root = NewPart(rp.start, rp.size, rp.type, rp.uuid, rp.name)
+                root_existing = rp.node
+                # Bos (dosya sistemi olmayan) veya Windows'ta hazirlanmis NTFS
+                # bolum: dogrudan ext4 olarak bicimlendirilir.
+                root_format = node.fstype not in {"ext4", "btrfs", "xfs"}
+            else:
+                if node.fstype != "ext4" or not node.fsuuid:
+                    raise InstallerError("Otomatik küçültme yalnız UUID'si bulunan ext4 için uygulanır; NTFS/XFS/Btrfs desteklenmez.")
+                if rp.start % alignment:
+                    raise InstallerError("Otomatik ext4 küçültme için bölüm başlangıcı 1 MiB hizalı olmalıdır.")
+                if c.root_size_gib < MIN_ROOT // GIB:
+                    raise InstallerError("Yeni Linux alanı en az 32 GiB olmalıdır.")
+                size = c.root_size_gib * GIB // sector
+                end_exclusive = ((rp.end + 1) // alignment) * alignment
+                start = end_exclusive - size
+                shrink_to = start - rp.start
+                if shrink_to * sector < MIN_RETAINED:
+                    raise InstallerError("Mevcut ext4 bölümünde en az 16 GiB bırakılmalıdır.")
+                root = NewPart(start, size, LINUX_TYPE, root_uuid, "Nodrium root")
+                shrink_source = rp.node
+    if root.size * sector < MIN_ROOT:
+        raise InstallerError("Linux kök bölümü için en az 32 GiB gerekli.")
+    if root.start <= 0 or root.size <= 0 or root.start + root.size - 1 > last_lba:
+        raise InstallerError("Planlanan bölüm sınırları geçersiz.")
+    if not (root.start + root.size <= boot.start or boot.start + boot.size <= root.start):
+        raise InstallerError("Kök ve açılış bölümü çakışıyor.")
+    if root_existing and not root_format:
+        actual_fsuuid = node.fsuuid if node else ""
+        root_fsuuid = actual_fsuuid if actual_fsuuid else new_uuid()
+    else:
+        root_fsuuid = new_uuid()
+    return Plan(c, disk, table, boot_mode, root, boot, root_existing, boot_existing,
+                shrink_source, shrink_to, table_id, first_lba, last_lba,
+                root_fsuuid, uuid.uuid4().hex[:8].upper(), "NODRIUM-" + uuid.uuid4().hex[:8].upper(),
+                root_format=root_format)
+
+
+def ext4_fields(text: str) -> dict[str, str]:
+    return {line.split(":", 1)[0].strip(): line.split(":", 1)[1].strip()
+            for line in text.splitlines() if ":" in line}
+
+
+def ext4_target_blocks(header: str, estimate: str, new_partition_bytes: int) -> int:
+    fields = ext4_fields(header)
+    try:
+        blocksize = int(fields["Block size"])
+        count = int(fields["Block count"])
+        match = re.search(r"Estimated minimum size of the filesystem:\s*(\d+)", estimate)
+        if not match:
+            raise ValueError("minimum boyut çıktısı bulunamadı")
+        minimum = int(match.group(1))
+    except (KeyError, ValueError) as exc:
+        raise InstallerError(f"ext4 boyut bilgisi çözülemedi: {exc}") from exc
+    # resize2fs dokümanı özellikle 1K/2K minimum tahmininde hata olabileceğini belirtir.
+    if blocksize != 4096:
+        raise InstallerError("Otomatik küçültme yalnız 4096 bayt bloklu ext4 üzerinde desteklenir.")
+    features = fields.get("Filesystem features", "").split()
+    if "bigalloc" in features or "journal_dev" in features or fields.get("Journal device", "0") not in {"0", "0x0000", "0x00000000"}:
+        raise InstallerError("bigalloc/harici journal ext4 küçültmesi desteklenmiyor.")
+    target = new_partition_bytes // blocksize
+    margin = max(2 * GIB // blocksize, math.ceil(minimum * 0.10))
+    if minimum <= 0 or target < minimum + margin:
+        raise InstallerError("ext4 için güvenli boşluk yetersiz: minimum tahmine ek en az 2 GiB / %10 pay gerekir.")
+    if target >= count:
+        raise InstallerError("Dosya sistemi zaten istenen boyuttan küçük/eşit. Bu özel durum otomatik küçültülmez; GParted kullanın.")
+    return target
+
+
+def validate_transition(before: PartitionTable, after: PartitionTable,
+                        new_root: Optional[NewPart] = None, shrink_node: str = "", shrink_size: int = 0):
+    if (before.label, before.id, before.sector_size, before.first_lba, before.last_lba) != (after.label, after.id, after.sector_size, after.first_lba, after.last_lba):
+        raise InstallerError("Bölüm işlemi beklenmedik biçimde GPT başlığını değiştirdi.")
+    expected_count = len(before.parts) + (1 if new_root else 0)
+    if len(after.parts) != expected_count:
+        raise InstallerError("İşlem sonrasında bölüm sayısı beklenenden farklı.")
+    for old in before.parts:
+        new = after.get(old.node)
+        expected = dataclasses.replace(old, size=shrink_size) if old.node == shrink_node else old
+        if new != expected:
+            raise InstallerError(f"Korunması gereken bölüm beklenmedik biçimde değişti: {old.node}")
+    if new_root:
+        matches = [p for p in after.parts if p.uuid == new_root.uuid]
+        if len(matches) != 1:
+            raise InstallerError("Yeni bölüm kendi UUID'si ile kesin olarak bulunamadı.")
+        p = matches[0]
+        if (p.start, p.size, p.type) != (new_root.start, new_root.size, new_root.type):
+            raise InstallerError("Yeni bölümün konumu/boyutu/türü plan ile uyuşmuyor.")
+        if p.node in {x.node for x in before.parts}:
+            raise InstallerError("Yeni bölüm eski bir aygıtı işaret ediyor.")
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    success: bool
+    cancelled: bool
+    message: str
+    log_dir: str
+    modified: bool = False
+    warnings: tuple[str, ...] = ()
+
+
+class InstallerEngine:
+    def __init__(self, emit: Callable[[str, object], None] = lambda *_: None):
+        self.emit = emit
+        self.cancel = threading.Event()
+        self.runner = CommandRunner(self.log, self.cancel)
+        self.inspector = Inspector(self.runner)
+        self.session_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+        self.work: Optional[Path] = None
+        self.target: Optional[Path] = None
+        self.log_dir: Optional[Path] = None
+        self._log_file = None
+        self._lock_file = None
+        self._prepared_plan: Optional[Plan] = None
+        self._install_started = False
+        self.root_node: Optional[BlockNode] = None
+        self.boot_node: Optional[BlockNode] = None
+        self.modified = False
+        self.warnings: list[str] = []
+
+    def set_emitter(self, emit: Callable[[str, object], None]):
+        """Yayıncıyı değiştirir.
+
+        Motor, plan olusturan is parcaciginda kurulur; o is parcaciginin
+        emit closure'u motorda kalir. Kurulum BASKA bir is parcaciginda
+        calistiginda yayin hala plan is parcacigina gider ve loglar
+        "Kurulum Gunlugu" kutusuna degil, plan loguna duser. Bu yuzden
+        kurulum oncesi yayincinin is parcacigina baglanmasi gerekir.
+        """
+        self.emit = emit
+
+    def log(self, message: str):
+        message = self.runner.redact(str(message)) if hasattr(self, "runner") else str(message)
+        message = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
+        if self._log_file:
+            self._log_file.write(f"{dt.datetime.now().isoformat(timespec='seconds')} {message}\n")
+            self._log_file.flush()
+        self.emit("log", message)
+
+    def status(self, text: str, fraction: Optional[float] = None):
+        self.log(text)
+        self.emit("status", text)
+        if fraction is not None:
+            self.emit("progress", max(0.0, min(1.0, fraction)))
+
+    def _open_session(self):
+        base = Path("/run/nodrium-installer")
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if base.is_symlink() or base.stat().st_uid != 0 or base.stat().st_mode & 0o022:
+            raise InstallerError("Güvenli çalışma dizini sahipliği/izinleri geçersiz.")
+        self.work = base / self.session_id
+        self.work.mkdir(mode=0o700)
+        self.target = self.work / "target"
+        self.target.mkdir(mode=0o700)
+        self.log_dir = Path("/var/log/nodrium-installer") / self.session_id
+        self.log_dir.mkdir(mode=0o700, parents=True)
+        self._log_file = open(self.log_dir / "install.log", "x", encoding="utf-8")
+        os.chmod(self.log_dir / "install.log", 0o600)
+        lock = base / "installer.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self._lock_file = os.fdopen(fd, "w")
+        try:
+            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise InstallerError("Başka bir Nodrium kurulum/ön kontrol oturumu açık.") from exc
+
+    @staticmethod
+    def environment_problems(boot: Optional[str] = None) -> list[str]:
+        boot = boot or detect_boot()
+        problems = []
+        if os.geteuid() != 0:
+            problems.append("Kurulum root yetkisi gerektirir; canlı oturumda sudo -E python3 nodrium-installer kullanın.")
+        if platform.system() != "Linux" or platform.machine().lower() not in {"x86_64", "amd64"}:
+            problems.append("Yalnız x86-64 Linux desteklenir.")
+        if not Path("/etc/arch-release").is_file() or not Path("/run/archiso").is_dir():
+            problems.append("Archiso tabanlı canlı Arch/Nodrium ortamı gerekli; kurulu ana sistemde kurulum engellenir.")
+        required = list(TOOLS_COMMON) + (["efibootmgr", "mkfs.fat", "fsck.fat"] if boot == "uefi" else [])
+        missing = [x for x in required if shutil.which(x, path=SAFE_PATH) is None]
+        if missing:
+            problems.append("Canlı ortamda eksik araçlar: " + ", ".join(missing))
+        try:
+            if boot == "uefi" and secure_boot_enabled():
+                problems.append("Secure Boot açık. Bu araç imzalı Secure Boot zinciri kurmaz; firmware'den kapatın.")
+        except OSError as exc:
+            problems.append(f"Secure Boot durumu doğrulanamadı: {exc}")
+        return problems
+
+    def prepare(self, config: InstallConfig) -> Plan:
+        config.validate()
+        self.runner.add_secret(config.password)
+        problems = self.environment_problems()
+        if problems:
+            raise InstallerError("\n".join(problems))
+        self._open_session()
+        self.status("Ön kontrol: disk, bölüm tablosu ve kullanım durumu doğrulanıyor…", 0.02)
+        disk = self.inspector.disk(config.disk)
+        table = self.inspector.table(disk)
+        plan = build_plan(config, disk, table, detect_boot())
+        if config.mode != "wipe":
+            self.inspector.check_protective_mbr(disk.path)
+            self.runner.run(["sfdisk", "--verify", disk.path])
+        if plan.boot_mode == "uefi":
+            self.runner.run(["efibootmgr", "--verbose"], timeout=30)
+            if plan.boot_existing:
+                self._check_existing_esp(plan)
+        if plan.shrink_source:
+            self.status("Ön kontrol: mevcut ext4 salt okunur olarak denetleniyor (hedefe yazılmaz)…", 0.05)
+            self.runner.run(["e2fsck", "-f", "-n", plan.shrink_source], stream=True, timeout=None)
+            self._ext4_blocks(plan)
+        self.status("Ön kontrol: paket anahtarlığı, ağ, aynalar ve paket adları kontrol ediliyor…", 0.10)
+        self.runner.run(["pacman-key", "--init"], timeout=600, stream=True)
+        self.runner.run(["pacman-key", "--populate", "archlinux"], timeout=600, stream=True)
+        # CPU seviyesi BURADA, pacstrap'ten ÖNCE algılanır. ALHP depoları canlı
+        # ortamın pacman yapılandırmasına ve pacstrap'in kullandığı
+        # /etc/nodrium-pacman.conf dosyasına eklenir; böylece base, KDE ve tüm
+        # uygulamalar x86-64-vN için yeniden derlenmiş ALHP paketlerinden gelir.
+        level = detect_cpu_level()
+        self._cpu_level = level
+        self._enable_alhp_install(level)
+        # Yalnız canlı ortamın paket veritabanı güncellenir; hedef henüz değiştirilmez.
+        self.runner.run(["pacman", "-Sy", "--noconfirm"], timeout=1200, stream=True)
+        packages = list(BASE_PACKAGES) + list(DES[config.de]["packages"])
+        cpu = Path("/proc/cpuinfo").read_text(errors="replace")
+        if "GenuineIntel" in cpu:
+            packages.append("intel-ucode")
+        elif "AuthenticAMD" in cpu:
+            packages.append("amd-ucode")
+        # Kurulum sihirbazinin PyQt6 arayuzu icin gereken paketler.
+        # (Ozel display manager kaldirildigi icin python-pam, vte3, xorg-xhost,
+        #  xorg-xdpyinfo ve gtk3 artik gerekmiyor.)
+        packages += ["python", "python-pyqt6", "python-pyqt6-webengine", "python-pillow"]
+        # Nodrium'a özel paketler yerel depodan (nodrium-local) kurulur:
+        # DEOX Desktop Uploader, AUR yardımcısı yay, Cortab uygulaması,
+        # Powerlevel10k teması (resmi depolarda yoktur) ve DEOX Studio.
+        packages += ["deox-desktop-uploader", "yay", "cortab",
+                     "zsh-theme-powerlevel10k"]
+        # Çekirdek: linux-zen. ALHP x86-64-vN deposu linux-zen'i o seviyeye
+        # göre derlediğinden (level yukarida, ALHP hazirliginda algilandi)
+        # pacstrap doğru seviyedeki paketi indirir; ayrı seviye çekirdeği
+        # gerekmez. zram-generator linux-zen ile sorunsuz kurulur.
+        packages = list(dict.fromkeys(packages))
+        self.runner.run(["pacman", "-Sp", "--noconfirm", "--print-format", "%n", *packages], timeout=600, stream=True)
+        plan = dataclasses.replace(plan, packages=tuple(packages))
+        self._assert_fresh(plan)
+        self._prepared_plan = plan
+        self.status("Ön kontroller tamamlandı. Hedef diske henüz yazılmadı; planı ve hedefi kontrol edin.", 0.15)
+        return plan
+
+    def _check_existing_esp(self, plan: Plan):
+        self.runner.run(["fsck.fat", "-n", plan.boot_existing], timeout=300, stream=True)
+        probe = self.work / "esp-check"
+        probe.mkdir(mode=0o700)
+        try:
+            self.runner.run(["mount", "-t", "vfat", "-o", "ro,nosuid,nodev,noexec", plan.boot_existing, str(probe)], timeout=None, interruptible=False)
+            info = self.inspector.mount_at(probe)
+            expected = next(p for p in plan.disk.partitions if p.path == plan.boot_existing)
+            if not info or info.get("maj:min") != expected.major_minor or "ro" not in info.get("options", "").split(","):
+                raise InstallerError("ESP salt okunur bağlaması doğrulanamadı.")
+            space = os.statvfs(probe)
+            if space.f_bavail * space.f_frsize < 32 * MIB:
+                raise InstallerError("Mevcut EFI bölümünde en az 32 MiB boş alan gerekli.")
+            if (probe / "EFI" / plan.bootloader_id).exists():
+                raise InstallerError("Yeni EFI dizini zaten mevcut; yeni plan oluşturun.")
+        finally:
+            if self.inspector.mount_at(probe, ignore_cancel=True):
+                self.runner.run(["umount", "--", str(probe)], timeout=None, interruptible=False, ignore_cancel=True)
+            with contextlib.suppress(OSError):
+                probe.rmdir()
+
+    def _ext4_blocks(self, plan: Plan) -> int:
+        header = self.runner.run(["dumpe2fs", "-h", plan.shrink_source], timeout=120).output
+        estimate = self.runner.run(["resize2fs", "-P", plan.shrink_source], timeout=None).output
+        return ext4_target_blocks(header, estimate, plan.shrink_to_sectors * plan.disk.logical_sector)
+
+    def _assert_idle_identity(self, plan: Plan) -> BlockNode:
+        disk = self.inspector.disk(plan.disk.path)
+        if disk.identity != plan.disk.identity:
+            raise InstallerError("Hedef disk değişti/çıkarıldı; kurulum durduruldu.")
+        reasons = disk.unavailable_reasons()
+        if reasons:
+            raise InstallerError("Hedef artık kullanımda/güvensiz:\n" + "\n".join(reasons))
+        return disk
+
+    def _assert_fresh(self, plan: Plan):
+        disk = self._assert_idle_identity(plan)
+        table = self.inspector.table(disk)
+        if disk.filesystem_signature != plan.disk.filesystem_signature:
+            raise InstallerError("Disk/bölüm içeriğinin kimliği ön kontrolden sonra değişti. Yeni ön kontrol gerekli.")
+        if (table.signature if table else None) != (plan.before.signature if plan.before else None):
+            raise InstallerError("Bölüm tablosu değişti. Eski kurulum planı kullanılmaz.")
+        if detect_boot() != plan.boot_mode:
+            raise InstallerError("Önyükleme ortamı değişti.")
+        if plan.boot_mode == "uefi" and secure_boot_enabled():
+            raise InstallerError("Secure Boot açık; kurulum durduruldu.")
+
+    def _backup(self, plan: Plan):
+        self._save_log_file("plan.json", json.dumps(plan.public(), ensure_ascii=False, indent=2))
+        result = self.runner.run(["sfdisk", "--dump", plan.disk.path], allowed=(0, 1))
+        if plan.before is not None:
+            if result.returncode != 0:
+                raise InstallerError("Bölüm tablosu yedeği alınamadı.\n" + result.output)
+            self._save_log_file("partition-table.sfdisk", result.output)
+            self.runner.run(["sfdisk", "--backup-pt-sectors", "--backup-file", str(self.log_dir / "partition-sectors"), plan.disk.path])
+        else:
+            self._save_log_file("partition-table.txt", "Ön kontrolde bölüm tablosu bulunamadı.\n")
+        self._save_log_file("UYARI.txt", "Bu dosyalar YALNIZ bölüm tablosu/teşhis yedeğidir. Kullanıcı dosyalarının yedeği değildir.\nBiçimlendirme/küçültme sonrası otomatik geri yükleme yapılmaz. Canlı ortam kapanınca bu günlükler kaybolabilir.\n")
+
+    def _save_log_file(self, name: str, content: str):
+        path = self.log_dir / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(self.runner.redact(content))
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _settled_table(self, plan: Plan) -> tuple[BlockNode, PartitionTable]:
+        try:
+            self.runner.run(["blockdev", "--rereadpt", plan.disk.path], timeout=None, interruptible=False)
+        except CommandError:
+            pass  # disk meşgulse atla
+        self.runner.run(["udevadm", "settle", "--timeout=30"], timeout=40)
+        disk = self._assert_idle_identity(plan)
+        table = self.inspector.table(disk)
+        if table is None:
+            raise InstallerError("İşlemden sonra bölüm tablosu bulunamadı.")
+        table.validate_gpt(disk)
+        self.runner.run(["sfdisk", "--verify", disk.path])
+        return disk, table
+
+    def _apply_layout(self, plan: Plan):
+        self._assert_fresh(plan)
+        c = plan.config
+        if c.mode == "wipe":
+            script = (f"label: gpt\nlabel-id: {plan.new_table_id}\nunit: sectors\nsector-size: {plan.disk.logical_sector}\n"
+                      f"table-length: 128\nfirst-lba: {plan.first_lba}\nlast-lba: {plan.last_lba}\n\n"
+                      + plan.boot.sfdisk_line() + plan.root.sfdisk_line())
+            args = ["sfdisk", "--wipe", "always", "--wipe-partitions", "always"]
+            self.runner.run([*args, "--no-act", plan.disk.path], input_text=script)
+            self._assert_fresh(plan)
+            self.modified = True
+            self.runner.run([*args, plan.disk.path], input_text=script, timeout=None, interruptible=False, stream=True)
+            disk, table = self._settled_table(plan)
+            if table.id != plan.new_table_id or len(table.parts) != 2:
+                raise InstallerError("Yeni GPT planla uyuşmuyor.")
+            for wanted in (plan.root, plan.boot):
+                matches = [p for p in table.parts if p.uuid == wanted.uuid]
+                if len(matches) != 1 or (matches[0].start, matches[0].size, matches[0].type) != (wanted.start, wanted.size, wanted.type):
+                    raise InstallerError("Oluşturulan bölüm sınırları/UUID'si yanlış.")
+        elif c.mode == "partition":
+            disk, table = self._assert_idle_identity(plan), plan.before
+        else:
+            before = plan.before
+            if plan.shrink_source:
+                self.status("Kritik adım: ext4 kontrolü ve küçültme. İptal, çalışan disk komutundan sonra uygulanır.", 0.23)
+                self._assert_fresh(plan)
+                self.modified = True
+                self.runner.run(["e2fsck", "-f", "-p", plan.shrink_source], allowed=(0, 1), timeout=None, interruptible=False, stream=True)
+                target_blocks = self._ext4_blocks(plan)
+                self._assert_fresh(plan)
+                self.runner.run(["resize2fs", "-p", plan.shrink_source, str(target_blocks)], timeout=None, interruptible=False, stream=True)
+                self.runner.run(["e2fsck", "-f", "-n", plan.shrink_source], timeout=None, interruptible=False, stream=True)
+                header = ext4_fields(self.runner.run(["dumpe2fs", "-h", plan.shrink_source]).output)
+                actual_bytes = int(header["Block count"]) * int(header["Block size"])
+                if actual_bytes > plan.shrink_to_sectors * plan.disk.logical_sector:
+                    raise InstallerError("Küçülen dosya sistemi yeni bölüm boyutuna sığmıyor; bölüm tablosuna dokunulmadı.")
+                self._assert_fresh(plan)
+                old = before.get(plan.shrink_source)
+                self.runner.run(["sfdisk", "--wipe", "never", "--wipe-partitions", "never", "--partno", str(old.number), plan.disk.path],
+                                input_text=f"size={plan.shrink_to_sectors}\n", timeout=None, interruptible=False, stream=True)
+                _, shrunk = self._settled_table(plan)
+                validate_transition(before, shrunk, shrink_node=old.node, shrink_size=plan.shrink_to_sectors)
+                before = shrunk
+            self._assert_idle_identity(plan)
+            current = self.inspector.table(self.inspector.disk(plan.disk.path))
+            if current is None or current.signature != before.signature:
+                raise InstallerError("Yeni bölüm oluşturmadan önce tablo beklenmedik biçimde değişti.")
+            args = ["sfdisk", "--append", "--wipe", "never", "--wipe-partitions", "never"]
+            self.runner.run([*args, "--no-act", plan.disk.path], input_text=plan.root.sfdisk_line())
+            self.modified = True
+            self.runner.run([*args, plan.disk.path], input_text=plan.root.sfdisk_line(), timeout=None, interruptible=False, stream=True)
+            disk, table = self._settled_table(plan)
+            validate_transition(before, table, new_root=plan.root)
+        root_matches = [p for p in table.parts if p.uuid == plan.root.uuid]
+        boot_matches = [p for p in table.parts if p.uuid == plan.boot.uuid]
+        if len(root_matches) != 1 or len(boot_matches) != 1 or root_matches[0].node == boot_matches[0].node:
+            raise InstallerError("Kök/açılış bölümlerinin kimlikleri kesin olarak doğrulanamadı.")
+        self.root_node = next((p for p in disk.partitions if p.path == root_matches[0].node), None)
+        self.boot_node = next((p for p in disk.partitions if p.path == boot_matches[0].node), None)
+        if not self.root_node or not self.boot_node:
+            raise InstallerError("Yeni bölümün çekirdek aygıtı hazır değil.")
+        self.inspector.check_node(self.root_node)
+        self.inspector.check_node(self.boot_node)
+        self._post_layout_signature = table.signature
+
+    def _assert_layout_and_nodes(self, plan: Plan):
+        disk = self._assert_idle_identity(plan)
+        table = self.inspector.table(disk)
+        if table is None or table.signature != self._post_layout_signature:
+            raise InstallerError("Biçimlendirme/bağlama öncesinde bölüm tablosu değişti.")
+        for expected in (self.root_node, self.boot_node):
+            matches = [p for p in disk.partitions if p.path == expected.path and p.major_minor == expected.major_minor and p.partuuid == expected.partuuid and p.size == expected.size]
+            if len(matches) != 1:
+                raise InstallerError("Bölüm aygıtı/kimliği değişti; işlem engellendi.")
+            self.inspector.check_node(matches[0])
+
+    def _blkid(self, path: str, tag: str) -> str:
+        return self.runner.run(["blkid", "-p", "-s", tag, "-o", "value", path], quiet=True).output.strip()
+
+    def _format(self, plan: Plan):
+        self._assert_layout_and_nodes(plan)
+        if plan.root_existing and not plan.root_format:
+            self.log(f"Mevcut bölüm korunuyor: {plan.root_existing} (yeniden formatlanmaz)")
+        else:
+            self.modified = True
+            self.runner.run(["mkfs.ext4", "-F", "-L", "nodrium-root", "-U", plan.root_fsuuid,
+                             "-E", "nodiscard", self.root_node.path], timeout=None, interruptible=False, stream=True)
+            if self._blkid(self.root_node.path, "TYPE") != "ext4" or self._blkid(self.root_node.path, "UUID").lower() != plan.root_fsuuid:
+                raise InstallerError("Kök dosya sistemi doğrulanamadı.")
+        # Mevcut ESP hiçbir koşulda biçimlendirilmez.
+        if plan.boot_mode == "uefi" and not plan.boot_existing:
+            self._assert_layout_and_nodes(plan)
+            self.modified = True
+            self.runner.run(["mkfs.fat", "-F", "32", "-n", "NODRIUM_EFI", "-i", plan.boot_volume_id, self.boot_node.path], timeout=None, interruptible=False, stream=True)
+        if plan.boot_mode == "uefi":
+            if self._blkid(self.boot_node.path, "TYPE") != "vfat":
+                raise InstallerError("EFI dosya sistemi FAT değil.")
+            if plan.boot_existing:
+                original = next(p for p in plan.disk.partitions if p.path == plan.boot_existing)
+                if self._blkid(self.boot_node.path, "UUID").lower() != original.fsuuid.lower():
+                    raise InstallerError("Mevcut EFI dosya sistemi kimliği değişti.")
+
+    def _verify_mounts(self, plan: Plan):
+        root = self.inspector.mount_at(self.target)
+        valid_fs = {"ext4", "btrfs", "xfs", "ntfs"}
+        if not root or root.get("maj:min") != self.root_node.major_minor or root.get("fstype") not in valid_fs or "rw" not in root.get("options", "").split(","):
+            raise InstallerError("Hedef kök bağlaması doğrulanamadı; canlı ortama yazma engellendi.")
+        if plan.boot_mode == "uefi":
+            boot = self.inspector.mount_at(self.target / "boot/efi")
+            if not boot or boot.get("maj:min") != self.boot_node.major_minor or boot.get("fstype") != "vfat":
+                raise InstallerError("EFI bağlaması doğrulanamadı.")
+
+    def _mount(self, plan: Plan):
+        self._assert_layout_and_nodes(plan)
+        if self.inspector.mount_at(self.target):
+            raise InstallerError("Oturumun hedef dizini zaten bağlı.")
+        fstype = self._blkid(self.root_node.path, "TYPE") or "ext4"
+        mount_opts = "rw,relatime"
+        if fstype == "ntfs":
+            mount_opts = "rw,relatime,uid=0,gid=0"
+        self.runner.run(["mount", "-t", fstype, "-o", mount_opts, self.root_node.path, str(self.target)], timeout=None, interruptible=False)
+        root = self.inspector.mount_at(self.target)
+        if not root or root.get("maj:min") != self.root_node.major_minor:
+            raise InstallerError("Kök mount başarısız/yanlış aygıt.")
+        if plan.boot_mode == "uefi":
+            esp = self.target / "boot/efi"
+            esp.mkdir(parents=True, mode=0o755)
+            self.runner.run(["mount", "-t", "vfat", "-o", "rw,umask=0077,nosuid,nodev,noexec", self.boot_node.path, str(esp)], timeout=None, interruptible=False)
+            space = os.statvfs(esp)
+            if space.f_bavail * space.f_frsize < 32 * MIB:
+                raise InstallerError("EFI bölümünde boş alan yetersiz.")
+        self._verify_mounts(plan)
+
+    def _write_target(self, relative: str, text: str, mode: int = 0o644):
+        if not self.target or relative.startswith("/") or ".." in Path(relative).parts:
+            raise InstallerError("Geçersiz hedef dosya yolu.")
+        path = self.target / relative
+        # Paketlerin normal /etc yapısına yazılır; hedef dışına yönlenen symlink reddedilir.
+        cursor = self.target
+        for part in Path(relative).parts[:-1]:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise InstallerError(f"Yapılandırma dizini symlink olamaz: {cursor}")
+            cursor.mkdir(mode=0o755, exist_ok=True)
+        if path.is_symlink():
+            os.unlink(path)
+        fd, temporary = tempfile.mkstemp(prefix=".nodrium-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), mode)
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+
+    def _chroot(self, *args, **kwargs) -> CommandResult:
+        return self.runner.run(["arch-chroot", str(self.target), *args], **kwargs)
+
+    def _chroot_ok(self, *args, **kwargs) -> bool:
+        """chroot komutunu çalıştırıp BAŞARILI olup olmadığını döndürür.
+
+        `systemctl enable` başarısız olduğunda istisna ATMAZ, sadece sıfır
+        dışı döner. Bu yüzden dönüş koduna bakmadan "başarılı" varsayılamaz.
+        """
+        try:
+            result = self._chroot(*args, **kwargs)
+        except Exception:
+            return False
+        rc = getattr(result, "returncode", None)
+        return rc == 0
+
+    def _install_brand(self, plan: Plan):
+        """Nodrium OS marka varliklarini (GRUB temasi) hedefe tasir.
+
+        Onceki surumde buna ek olarak ozel display manager (nodrium-dm) de
+        kuruluyordu; o yordam tamamen kaldirildigi icin artik yalnizca
+        marka dosyalari tasinir. Giris ekrani olarak sddm kullanilir.
+        """
+        theme_src = Path("/usr/share/grub/themes/nodrium")
+        if theme_src.is_dir():
+            theme_dst = self.target / "usr" / "share" / "grub" / "themes" / "nodrium"
+            theme_dst.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(theme_src, theme_dst, dirs_exist_ok=True)
+            self.log("[grub] Nodrium temasi hedefe kopyalandi")
+            grub_defaults = self.target / "etc" / "default" / "grub"
+            grub_defaults.parent.mkdir(parents=True, exist_ok=True)
+            if grub_defaults.is_file():
+                text = grub_defaults.read_text()
+                if re.search(r"^GRUB_THEME=", text, re.M):
+                    text = re.sub(
+                        r"^GRUB_THEME=.*$",
+                        'GRUB_THEME="/usr/share/grub/themes/nodrium/theme.txt"',
+                        text, flags=re.M,
+                    )
+                else:
+                    text += '\nGRUB_THEME="/usr/share/grub/themes/nodrium/theme.txt"\n'
+                grub_defaults.write_text(text)
+
+    # --- cortab (Electron) uygulama izinleri ---
+    def _configure_cortab(self):
+        """Cortab (Electron) uygulamasinin dosya izinlerini duzeltir.
+
+        Paket icinde gelen dosyalar 777 moddadir (/opt/cortab). Electron
+        yazilabilir dosyalara ihtiyac duymaz, bu yuzden izinler daraltilir.
+        Sandbox, SUID yardimcisi yerine kullanici ad alani (user namespace)
+        ile calisir; setuid biti AÇILMAZ (her ortamda guvenli degildir).
+        Ayni duzeltme canli ortamda customize_airootfs.sh icinde yapilir.
+        """
+        if not (self.target / "opt/cortab").is_dir():
+            return
+        self._chroot("chmod", "-R", "go-w", "/opt/cortab")
+        self._chroot("chmod", "755", "/opt/cortab/cortab", "/opt/cortab/chrome-sandbox")
+        self.log("Cortab uygulama izinleri duzeltildi")
+
+    # --- pacman -Syu sonrasi DEOX guncellemesi ---
+    def _configure_deox_sync(self):
+        """Hedefe pacman kancasini kurar.
+
+        Kanca, pacman bir paketi yukselttiginde (Operation=Upgrade) tetiklenir
+        ve "deox -Syu" ile DEOX katalog paketlerini de gunceller. Siralama
+        korunur: once pacman tamamlanir, sonra deox (kanca betigi hedef db
+        kilidinin kalkmasini bekler).
+        """
+        files = (
+            ("/usr/local/bin/nodrium-deox-sync",
+             "usr/local/bin/nodrium-deox-sync", 0o755),
+            ("/usr/share/libalpm/hooks/50-nodrium-deox-sync.hook",
+             "usr/share/libalpm/hooks/50-nodrium-deox-sync.hook", 0o644),
+        )
+        for source, relative, mode in files:
+            src = Path(source)
+            if not src.is_file():
+                raise InstallerError(
+                    f"DEOX guncelleme kancasi canli ortamda bulunamadi: {source}"
+                )
+            destination = self.target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                os.unlink(destination)
+            shutil.copy2(src, destination)
+            os.chmod(destination, mode)
+            self._chroot("chown", "0:0", "/" + relative)
+        self.log("pacman -Syu -> deox -Syu kancasi hedefe kuruldu")
+
+    # --- dx_pkg: her derlemede uygulanan DEOX paket listesi ---
+    def _configure_dx_pkg(self):
+        """dx_pkg dosyasini hedefe kurar ve icindeki DEOX komutlarini uygular.
+
+        dx_pkg depo kokunde TEK bir dosyadir. build.sh onu
+        /etc/nodrium/dx_pkg konumuna kopyalar ve canli ISO hazirlanirken
+        uygular; ayni dosya burada hedef sisteme de tasinir. Boylece sisteme
+        DEOX paketi eklemek icin tek bir yere yazmak yeterlidir.
+
+        Uygulama EN IYI CABADIR:
+          - Dosya yoksa sessizce atlanir.
+          - Ag yoksa atlanir (kurulum internet olmadan tamamlanabilir).
+          - Bir paket kurulamazsa uyari yazilir, kurulum DURMAZ.
+        """
+        files = (
+            ("/etc/nodrium/dx_pkg", "etc/nodrium/dx_pkg", 0o644),
+            ("/usr/local/bin/nodrium-dx-pkg", "usr/local/bin/nodrium-dx-pkg", 0o755),
+            ("/usr/local/bin/nodrium-first-run", "usr/local/bin/nodrium-first-run", 0o755),
+        )
+        for source, relative, mode in files:
+            src = Path(source)
+            if not src.is_file():
+                self.log(f"[dx_pkg] UYARI: canli ortamda yok: {source}")
+                continue
+            destination = self.target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                os.unlink(destination)
+            shutil.copy2(src, destination)
+            os.chmod(destination, mode)
+            self._chroot("chown", "0:0", "/" + relative)
+
+        if not (self.target / "etc/nodrium/dx_pkg").is_file():
+            return
+
+        # Ag yoksa DEOX indirme yapamaz; kurulumu bekletmenin anlami yok.
+        if not self._chroot_ok(
+            "sh", "-c",
+            "timeout 8 getent hosts media.githubusercontent.com >/dev/null 2>&1",
+        ):
+            self.log("[dx_pkg] ag yok - DEOX adimi atlandi "
+                     "(paketler yerel depodan kuruldu)")
+            return
+
+        self.log("[dx_pkg] hedef sisteme uygulaniyor (en iyi caba)")
+        try:
+            self._chroot("/usr/local/bin/nodrium-dx-pkg", "/etc/nodrium/dx_pkg",
+                         timeout=3600, stream=True)
+        except Exception as exc:
+            self.log(f"[dx_pkg] UYARI: uygulanamadi: {exc}")
+        self.log("[dx_pkg] tamamlandi")
+
+    # --- @first-run: kurulumdan sonra ilk oturumda bir kez acilan uygulamalar ---
+    def _configure_first_run(self, username: str):
+        """dx_pkg icindeki @first-run satirlarindan otomatik baslatma girdisi uretir.
+
+        Girdi, oturum acilisinda `nodrium-first-run <komut>` calistirir:
+        uygulama yalnizca ILK oturumda acilir, durum dosyasi yazilir ve
+        girdi silinir. Kullanici daha sonra uygulamayi menuden istedigi
+        zaman acar.
+
+        Ornek dx_pkg satiri:  @first-run hello
+        """
+        dx_file = self.target / "etc/nodrium/dx_pkg"
+        if not dx_file.is_file():
+            return
+        try:
+            text = dx_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self.log(f"[first-run] dx_pkg okunamadi: {exc}")
+            return
+
+        entries: list[tuple[str, str]] = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line.startswith("@first-run "):
+                continue
+            command = line[len("@first-run "):].strip()
+            if not command:
+                continue
+            try:
+                parts = shlex.split(command)
+            except ValueError:
+                self.log(f"[first-run] gecersiz satir atlandi: {line}")
+                continue
+            if not parts:
+                continue
+            base = Path(parts[0]).name
+            state = "".join(ch for ch in base if ch.isalnum() or ch in "-_")
+            if not state:
+                continue
+            entries.append((state, command))
+
+        if not entries:
+            self.log("[first-run] @first-run satiri yok")
+            return
+
+        autostart = self.target / f"home/{username}/.config/autostart"
+        autostart.mkdir(parents=True, exist_ok=True)
+        for state, command in entries:
+            exec_line = " ".join(
+                ["/usr/local/bin/nodrium-first-run"]
+                + [shlex.quote(part) for part in shlex.split(command)]
+            )
+            content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name=Nodrium Ilk Acilis ({state})\n"
+                "Comment=Yalnizca ilk oturumda bir kez acilir\n"
+                f"Exec={exec_line}\n"
+                "Terminal=false\n"
+                "NoDisplay=true\n"
+                "X-GNOME-Autostart-enabled=true\n"
+            )
+            path = autostart / f"nodrium-{state}.desktop"
+            path.write_text(content, encoding="utf-8")
+            os.chmod(path, 0o644)
+        self.log(f"[first-run] {len(entries)} uygulama ilk oturuma isaretlendi")
+
+    # --- ALHP: x86-64-vN için optimize edilmiş paket depoları ---
+    @staticmethod
+    def _enable_pacman_candy(text: str) -> str:
+        """pacman.conf: Color, ILoveCandy, DisableDownloadTimeout, DisableSandbox.
+
+        DisableDownloadTimeout yavaş/kararsız bağlantılarda "Operation too slow"
+        hatasını engeller; DisableSandbox indirme sırasında oluşan Landlock /
+        seccomp sorunlarını devre dışı bırakır (pacman 7+).
+        """
+        text = re.sub(r"(?m)^[ \t]*#[ \t]*Color[ \t]*$", "Color", text, count=1)
+        if not re.search(r"(?m)^[ \t]*Color[ \t]*$", text):
+            text = text.replace("[options]", "[options]\nColor", 1)
+        if not re.search(r"(?m)^[ \t]*ILoveCandy[ \t]*$", text):
+            text = re.sub(r"(?m)^([ \t]*Color[ \t]*)$", r"\1\nILoveCandy", text, count=1)
+        for option in ("DisableDownloadTimeout", "DisableSandbox"):
+            if not re.search(rf"(?m)^[ \t]*{option}[ \t]*$", text):
+                text = re.sub(r"(?m)^([ \t]*ILoveCandy[ \t]*)$", rf"\1\n{option}", text, count=1)
+        return text
+
+    def _import_alhp_key_file(self, gpgdir: Path | None = None) -> bool:
+        """ISO'ya gömülü ALHP anahtarını keyring'e ekler ve yerel imzalar.
+
+        gpgdir=None → canlı keyring; verilirse o keyring (hedef sistem)
+        kullanılır. Keyserver gerekmez, çevrimdışı kurulumda da çalışır.
+        """
+        key_file = Path(ALHP_KEY_FILE)
+        if not key_file.is_file():
+            self.log(f"[ALHP] gömülü anahtar dosyası bulunamadı: {key_file}")
+            return False
+        argv = ["pacman-key"]
+        if gpgdir is not None:
+            argv += ["--gpgdir", str(gpgdir)]
+        try:
+            self.runner.run([*argv, "--add", str(key_file)], timeout=120, stream=True)
+            self.runner.run([*argv, "--lsign-key", ALHP_KEY], timeout=120, stream=True)
+            return True
+        except Exception as exc:
+            self.log(f"[ALHP] gömülü anahtar içe aktarılamadı ({gpgdir or 'canlı keyring'}): {exc}")
+            return False
+
+    def _fetch_alhp_key(self, chroot: bool = False) -> bool:
+        """ALHP imza anahtarını keyring'e alır ve yerel olarak imzalar (lsign).
+
+        chroot=False → canlı ortam, chroot=True → hedef sistem.
+        Önce ISO'ya gömülü anahtar dosyası denenir; böylece keyserver'a
+        bağımlılık yoktur. Dosya yoksa keyserver'lar yedek yoldur.
+        İmza doğrulaması anahtarın keyring'de OLMASINI ve lsign ile
+        güvenilir OLARAK İŞARETLENMESİNİ gerektirir; ikisi de sağlanmazsa
+        pacman "unknown trust / anahtar bulunamadı" hatası verir.
+        """
+        gpgdir = (self.target / "etc/pacman.d/gnupg") if chroot else None
+        if self._import_alhp_key_file(gpgdir):
+            self.log("[ALHP] anahtar ISO'daki gömülü dosyadan alındı ve imzalandı")
+            return True
+        run = self._chroot if chroot else self.runner.run
+        for server in ("keyserver.ubuntu.com", "keys.openpgp.org", "pgp.mit.edu"):
+            try:
+                run(["pacman-key", "--recv-keys", ALHP_KEY, "--keyserver", server],
+                    timeout=180, stream=True)
+                run(["pacman-key", "--lsign-key", ALHP_KEY], timeout=120, stream=True)
+                self.log(f"[ALHP] anahtar alındı ve imzalandı ({server})")
+                return True
+            except Exception as exc:
+                self.log(f"[ALHP] anahtar sunucusu {server} başarısız: {exc}")
+        return False
+
+    @staticmethod
+    def _insert_alhp(text: str, level: str, sig_level: str | None = None) -> str:
+        """[core]/[extra] bölümlerinin ÖNÜNE ALHP depolarını ekler.
+
+        ALHP depoları resmi depoların önünde olmalıdır; aksi hâlde pacman
+        aynı sürümü resmi depodan seçer ve optimizasyon kaybolur.
+        """
+        for section, anchor in ((f"core-x86-64-{level}", "[core]"),
+                                (f"extra-x86-64-{level}", "[extra]")):
+            if f"[{section}]" in text:
+                continue
+            sig = f"SigLevel = {sig_level}\n" if sig_level else ""
+            block = f"[{section}]\n{sig}Include = /etc/pacman.d/alhp-mirrorlist\n\n"
+            if anchor in text:
+                text = text.replace(anchor, block + anchor, 1)
+            else:
+                text = text.rstrip("\n") + "\n\n" + block
+        return text
+
+    @staticmethod
+    def _strip_alhp(text: str, level: str) -> str:
+        """ALHP depo bloklarini pacman.conf metninden cikarir."""
+        targets = {f"[core-x86-64-{level}]", f"[extra-x86-64-{level}]"}
+        out = []
+        skipping = False
+        for line in text.splitlines(keepends=True):
+            baslik = line.strip()
+            if baslik.startswith("[") and baslik.endswith("]"):
+                skipping = baslik in targets
+                if skipping:
+                    continue
+            if not skipping:
+                out.append(line)
+        return re.sub(r"\n{3,}", "\n\n", "".join(out))
+
+    def _disable_alhp_install(self, level: str) -> None:
+        """ALHP bloklarini canli + pacstrap yapilandirmalarindan kaldirir."""
+        for conf in (Path("/etc/pacman.conf"), Path("/etc/nodrium-pacman.conf")):
+            try:
+                text = conf.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            updated = self._strip_alhp(text, level)
+            if updated != text:
+                with contextlib.suppress(OSError):
+                    conf.write_text(updated, encoding="utf-8")
+
+    def _enable_alhp_install(self, level: str) -> bool:
+        """ALHP'yi canlı ortamda ve pacstrap yapılandırmasında etkinleştirir.
+
+        Kurulumdan ÖNCE çalışır: base, KDE ve tüm uygulamalar x86-64-vN
+        için yeniden derlenmiş ALHP paketlerinden indirilir. Ağ yoksa veya
+        senkronizasyon başarısızsa yapılan değişiklik geri alınır ve resmi
+        depolarla devam edilir; kurulum bu yüzden durmaz.
+        """
+        self.log(f"[ALHP] x86-64-{level} depoları kurulum için hazırlanıyor…")
+        mirror = Path("/etc/pacman.d/alhp-mirrorlist")
+        try:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            mirror.write_text(ALHP_MIRRORLIST, encoding="utf-8")
+        except OSError as exc:
+            self.log(f"[ALHP] mirrorlist yazılamadı; resmi depolarla devam: {exc}")
+            return False
+
+        # ALHP imza anahtarı canlı keyring'e alınır; yoksa pacman imza
+        # doğrulamasında "unknown trust" hatası verir. Anahtar yoksa ALHP
+        # depoları hiç eklenmez: imzası doğrulanamayan depo sync'i bozar.
+        if not self._fetch_alhp_key(chroot=False):
+            self.log("[ALHP] anahtar alınamadı; resmi depolarla devam")
+            return False
+
+        originals: dict[Path, str] = {}
+        for conf in (Path("/etc/pacman.conf"), Path("/etc/nodrium-pacman.conf")):
+            try:
+                text = conf.read_text(encoding="utf-8")
+            except OSError as exc:
+                self.log(f"[ALHP] {conf} okunamadı: {exc}")
+                continue
+            updated = self._insert_alhp(text, level)
+            if updated == text:
+                continue
+            originals[conf] = text
+            try:
+                conf.write_text(updated, encoding="utf-8")
+            except OSError as exc:
+                self.log(f"[ALHP] {conf} yazılamadı: {exc}")
+                originals.pop(conf, None)
+
+        if not originals:
+            self.log("[ALHP] depolar zaten etkin")
+            return True
+
+        try:
+            self.runner.run(["pacman", "-Syy", "--noconfirm"], timeout=1800, stream=True)
+        except Exception as exc:
+            for conf, text in originals.items():
+                with contextlib.suppress(OSError):
+                    conf.write_text(text, encoding="utf-8")
+            self.log(f"[ALHP] senkronizasyon başarısız; resmi depolarla devam: {exc}")
+            return False
+        self.log(f"[ALHP] x86-64-{level} depoları etkin; paketler ALHP'den kurulacak")
+        return True
+
+    def _configure_alhp(self, level: str):
+        """core-x86-64-vN / extra-x86-64-vN depolarını HEDEFTE KALICI yapar.
+
+        Hedef keyring, pacstrap -K ile yalnız Arch anahtarlarıyla dolar; ALHP
+        anahtarı içinde YOKTUR. Anahtar ISO'daki gömülü dosyadan hedef
+        keyring'e aktarılır (keyserver gerekmez). Anahtar aktarılamazsa
+        depolar hiç eklenmez: imzası doğrulanamayan bir depo `pacman -Syu`'yu
+        tamamen bozar ("anahtar tanınmıyor / geçersiz veritabanı" hatası).
+        """
+        core = f"core-x86-64-{level}"
+        extra = f"extra-x86-64-{level}"
+        conf_path = self.target / "etc/pacman.conf"
+        try:
+            original = conf_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            self.log(f"[ALHP] pacman.conf okunamadı, atlandı: {exc}")
+            return
+
+        if not self._fetch_alhp_key(chroot=True):
+            self.log("[ALHP] UYARI: anahtar alınamadı; ALHP depoları devre dışı bırakıldı")
+            conf = self._strip_alhp(original, level)
+            if conf != original:
+                self._write_target("etc/pacman.conf", conf)
+            self._remove_alhp_guard()
+            return
+
+        self.log(f"[ALHP] x86-64-{level} depoları hedefe KALICI olarak yazılıyor…")
+        self._write_target("etc/pacman.d/alhp-mirrorlist", ALHP_MIRRORLIST)
+
+        conf = self._insert_alhp(original, level)
+        if conf == original:
+            self.log("[ALHP] depolar zaten yapılandırılmış")
+        else:
+            self._write_target("etc/pacman.conf", conf)
+            self.log(f"[ALHP] [{core}] ve [{extra}] hedef pacman.conf dosyasına eklendi")
+
+        if self._chroot_ok("pacman", "-Syy", timeout=1800, stream=True):
+            self.log(f"[ALHP] x86-64-{level} depoları hedefte etkin ve kalıcı")
+        else:
+            self.log("[ALHP] UYARI: pacman -Syy başarısız (ağ?); depolar yine de yapılandırmada bırakıldı")
+        # Kısmi güncelleme koruması: depo yapılandırıldığı sürece kanca gerekir.
+        self._install_alhp_guard()
+
+    def _remove_alhp_guard(self) -> None:
+        """ALHP koruma kancasını hedeften kaldırır (ALHP devre dışıysa)."""
+        removed = False
+        for _, relative, _ in ALHP_GUARD_FILES:
+            path = self.target / relative
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                    removed = True
+            except OSError:
+                continue
+        if removed:
+            self.log("[ALHP] kısmi güncelleme koruması kaldırıldı")
+
+    def _install_alhp_guard(self) -> None:
+        """ALHP kısmi güncelleme korumasını hedef sisteme kurar.
+
+        pacman işleminden ÖNCE çalışır; resmî sürüm ALHP sürümünden yeniyse
+        (ALHP geride kalmışsa) güncellemeyi iptal eder. Böylece "bazıları
+        güncellendi, bazıları güncellenmedi" durumu oluşmaz.
+        """
+        for source, relative, mode in ALHP_GUARD_FILES:
+            src = Path(source)
+            if not src.is_file():
+                self.log(f"[ALHP] UYARI: koruma dosyası canlı ortamda yok: {source}")
+                continue
+            destination = self.target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                os.unlink(destination)
+            shutil.copy2(src, destination)
+            os.chmod(destination, mode)
+            self._chroot("chown", "0:0", "/" + relative)
+        self.log("[ALHP] kısmi güncelleme koruması kuruldu (pacman PreTransaction)")
+
+    def _configure_pacman_ui(self):
+        """Hedef pacman.conf: renkli çıktı + ILoveCandy (en iyi çaba)."""
+        conf_path = self.target / "etc/pacman.conf"
+        try:
+            original = conf_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            self.log(f"[pacman] pacman.conf okunamadı, Color/ILoveCandy atlandı: {exc}")
+            return
+        updated = self._enable_pacman_candy(original)
+        if updated != original:
+            self._write_target("etc/pacman.conf", updated)
+            self.log("[pacman] Color + ILoveCandy + DisableDownloadTimeout + DisableSandbox etkinleştirildi")
+
+    def _configure(self, plan: Plan):
+        self._verify_mounts(plan)
+        self._configure_pacman_ui()
+        c = plan.config
+        fstab = self.runner.run(["genfstab", "-U", str(self.target)]).output
+        records = [line.split() for line in fstab.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        roots = [r for r in records if len(r) >= 4 and r[1] == "/"]
+        if len(roots) != 1 or roots[0][0].lower() != f"UUID={plan.root_fsuuid}".lower():
+            raise InstallerError("Üretilen fstab doğru kök UUID'sini içermiyor.")
+        root_fstype = self._blkid(self.root_node.path, "TYPE") or "ext4"
+        if roots[0][2] != root_fstype:
+            raise InstallerError(f"fstab dosya sistemi uyuşmazlığı: beklenen {root_fstype}, fstab'da {roots[0][2]}")
+        if plan.boot_mode == "uefi":
+            boot_uuid = self._blkid(self.boot_node.path, "UUID")
+            boots = [r for r in records if len(r) >= 4 and r[1] == "/boot/efi"]
+            if len(boots) != 1 or boots[0][0].lower() != f"UUID={boot_uuid}".lower():
+                raise InstallerError("fstab EFI UUID'si yanlış/eksik.")
+        self._write_target("etc/fstab", fstab)
+        self._write_target("etc/hostname", c.hostname + "\n")
+        self._write_target("etc/hosts", f"127.0.0.1 localhost\n::1 localhost\n127.0.1.1 {c.hostname}.localdomain {c.hostname}\n")
+        self._write_target("etc/locale.gen", "tr_TR.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n")
+        self._write_target("etc/locale.conf", f"LANG={c.locale}\n")
+        # vconsole: FONT belirtilmezse mkinitcpio'nun consolefont hook'u
+        # "no font found in configuration" verip exit 1 yapar; run_build_hook bu
+        # donus degerini yok saydigi icin mkinitcpio hata vermez AMA
+        # add_runscript cagrilmaZ - yani initramfs'a font ve calistirma betigi
+        # eklenmez. Sonuc: hedef sistemde konsol font'u HIC yuklenmez, kernel'in
+        # varsayilan VGA font'u kalir ve Turkce karakterler (ı İ ş ğ ç ö ü)
+        # konsolda bozuk gorunur. Canli ortamda bu degerler vconsole.conf'ta
+        # mevcuttur (lat9w-16 = ISO-8859-9, Turkce icin); hedefe de tasinir.
+        # FONT_MAP, setfont'un Unicode -> charset eslemesini saglar.
+        self._write_target("etc/vconsole.conf",
+                           f"KEYMAP={c.keyboard}\nFONT=lat9w-16\nFONT_MAP=8859-9\n")
+        # machine-id: hedefte dosya hic yoktu. "uninitialized" yazilir; systemd
+        # ilk acilista benzersiz bir kimlik uretir (machine-id(5)). Boylece canli
+        # ortamin/sablonun kimligi kopyalanmis olmaz - ayni machine-id'ye sahip
+        # iki sistem ayni agda DHCP/DUID cakismasina yol acabilir.
+        self._write_target("etc/machine-id", "uninitialized\n", 0o444)
+        # Kalici journal: /var/log/journal varsa journald Storage=auto ile diska
+        # yazar; yoksa journal yalnizca RAM'de tutulur ve yeniden baslantida kaybolur.
+        (self.target / "var/log/journal").mkdir(parents=True, exist_ok=True)
+        try:
+            self._chroot("chown", "root:systemd-journal", "/var/log/journal")
+            self._chroot("chmod", "2755", "/var/log/journal")
+        except Exception as exc:
+            self.log(f"[journal] dizin izinleri ayarlanamadi: {exc}")
+        xkb = "tr" if c.keyboard == "trq" else "us"
+        self._write_target("etc/X11/xorg.conf.d/00-keyboard.conf",
+                           f'Section "InputClass"\n Identifier "system-keyboard"\n MatchIsKeyboard "on"\n Option "XkbLayout" "{xkb}"\nEndSection\n')
+        self._chroot("ln", "-sfn", f"/usr/share/zoneinfo/{c.timezone}", "/etc/localtime")
+        self._chroot("locale-gen", stream=True)
+        # Sanal makinelerde fiziksel RTC bulunmayabilir. Bu tek adım açık uyarı ile opsiyoneldir.
+        try:
+            self._chroot("hwclock", "--systohc", timeout=30)
+        except CommandError as exc:
+            warning = "Donanım saati ayarlanamadı; ağ saat eşitlemesi etkinleştirilecek."
+            self.warnings.append(warning)
+            self.log(warning + "\n" + str(exc))
+        # Varsayilan kabuk zsh (Powerlevel10k teması + otomatik tamamlama).
+        self._chroot("useradd", "-m", "-G", "wheel", "-s", "/bin/zsh", "--", c.username)
+        self._chroot("chpasswd", input_text=f"{c.username}:{c.password}\n")
+        self._chroot("usermod", "--lock", "root")
+        self._write_target("etc/sudoers.d/10-nodrium-wheel", "%wheel ALL=(ALL:ALL) ALL\n", 0o440)
+        self._chroot("visudo", "-cf", "/etc/sudoers")
+        # zram: zram-generator paketle birlikte kurulur (linux-zen'de ZRAM
+        # destegi var), yapilandirma dosyasi her zaman yazilir.
+        self._write_target("etc/systemd/zram-generator.conf",
+                           "[zram0]\nzram-size = min(ram / 2, 4096)\n"
+                           "compression-algorithm = zstd\nswap-priority = 100\n")
+        # Servisler + giriş ekranı.
+        # Ozel display manager (nodrium-dm) kaldirildi; giris ekrani olarak
+        # SDDM kullanilir. Once nodrium-dm'yi denemek yerine dogrudan sddm
+        # etkinlestiriyoruz; etkinlesmezse hedege giris ekrani olmayan bir
+        # sistem birakmayip hata veriyoruz.
+        self._chroot("systemctl", "enable", "NetworkManager.service", "systemd-timesyncd.service", stream=True)
+        if not self._chroot_ok("systemctl", "enable", "sddm.service"):
+            self.log("[HATA] sddm.service etkinlestirilemedi; hedefte giris ekrani olmayacak")
+            raise InstallerError(
+                "Giriş ekrani (sddm) etkinlestirilemedi. Kurulum iptal ediliyor "
+                "cunku sistem acilista oturum acamaz."
+            )
+        self._chroot("systemctl", "set-default", "graphical.target")
+        # sched_ext (scx_lavd) KALDIRILDI: ISO'ya alinmasina karar verilmedi.
+        # Cortab uygulamasinin dosya izinlerini duzelt.
+        self._configure_cortab()
+        # pacman -Syu ile DEOX paketlerinin de guncellilmesini sagla.
+        self._configure_deox_sync()
+        # SDDM otomatik giris
+        sddm_conf = self.target / "etc/sddm.conf.d"
+        sddm_conf.mkdir(parents=True, exist_ok=True)
+        session_file = "plasma.desktop"
+        (sddm_conf / "00-autologin.conf").write_text(
+            f"[Autologin]\nUser={c.username}\nSession={session_file}\n"
+        )
+        # Nodrium os-release
+        # DÜZELTME: Önceden ISO'nun yazdığı os-release'den FARKLI ve eksik bir
+        # metin yazılıyordu (PRETTY_NAME parantezli değil, alan adı nodrium.os,
+        # VERSION_CODENAME/ANSI_COLOR/CPE_NAME yok, LOGO=linux). Böylece
+        # hedef sistemde lsb_release/fastfetch/SDDM farklı surum gosteriyordu.
+        # Artık tek dogruluk kaynagi kullaniliyor.
+        # CPU seviyesi: os-release'te "Nodrium OS v3" olarak görünür ve
+        # hedefe işaretçi yazılır (sonraki güncellemeler/kurulumlar için).
+        cpu_level = detect_cpu_level()
+        self._write_target("etc/os-release", os_release_text(cpu_level))
+        self._write_target("etc/nodrium/cpu-level", cpu_level + "\n")
+        # NOT: "/home/<kullanici>/.config" dizini burada henüz OLMAYABİLİR
+        # (skel'de .config yoksa useradd onu oluşturmaz). Bu dizinde chown
+        # çalıştırılırsa "No such file or directory" ile komut BAŞARISIZ olur
+        # ve tüm kurulum düşer. Dizin aşağıda (skel kopyası) oluşturuluyor,
+        # sahiplik en sonda tek seferde (chown -R /home/<kullanici>) düzeltiliyor.
+        # Arch lsb-release temizle
+        self._chroot("rm", "-f", "/etc/lsb-release")
+        self._write_target("etc/lsb-release", "DISTRIB_ID=Nodrium\nDISTRIB_RELEASE=rolling\nDISTRIB_CODENAME=Nodrium\nDISTRIB_DESCRIPTION=Nodrium OS\n")
+        self._write_target("etc/nodrium-installer-release", f"INSTALLER_VERSION={VERSION}\nBASE=nodrium\nDESKTOP={c.de}\n")
+        # Marka varliklarini (logo) hedefe kopyala
+        nodrium_share = self.target / "usr" / "share" / "nodrium"
+        nodrium_share.mkdir(parents=True, exist_ok=True)
+        logo_src = Path("/usr/share/nodrium/nodrium-logo.png")
+        if logo_src.is_file():
+            shutil.copy2(logo_src, nodrium_share / "nodrium-logo.png")
+        # TÜM İSKELET: canlı ISO'nun /etc/skel dizini (Papirus ikonları,
+        # kullanıcı dosyaları, zsh/kabuk noktaları) hedef kullanıcının
+        # evine BİREBİR kopyalanır. Seçici liste yoktur: ne varsa gelir.
+        # KDE özelleştirmeleri (panel, plasmoid, tema, duvar kağıdı) skel'den
+        # kaldırıldı; stok KDE dosyaları ilk açılışta kendiliğinden oluşur.
+        skel_root = Path("/etc/skel")
+        user_home = self.target / f"home/{c.username}"
+        if skel_root.is_dir():
+            shutil.copytree(skel_root, user_home, dirs_exist_ok=True, symlinks=True)
+            dosya = sum(1 for p in skel_root.rglob("*") if p.is_file())
+            self.log(f"[skel] /etc/skel tamamı kullanıcı evine kopyalandı ({dosya} dosya)")
+            # Gelecekte açılacak kullanıcılar da aynı özelleştirmeleri alsın.
+            shutil.copytree(skel_root, self.target / "etc/skel",
+                            dirs_exist_ok=True, symlinks=True)
+            self.log("[skel] /etc/skel hedef sistemde de güncellendi")
+            # Kurulum sihirbazının masaüstü kısayolu YALNIZ canlı ortam içindir;
+            # kurulmuş sistemde gereksiz simge bırakmasın.
+            for masaustu in ("Masaüstü", "Desktop"):
+                simge = user_home / masaustu / "nodrium-installer.desktop"
+                if simge.is_file():
+                    simge.unlink()
+                    self.log(f"[skel] {masaustu}/nodrium-installer.desktop kaldırıldı")
+                skel_simge = self.target / "etc/skel" / masaustu / "nodrium-installer.desktop"
+                if skel_simge.is_file():
+                    skel_simge.unlink()
+        # Bashrc kopyala
+        user_bashrc = self.target / f"home/{c.username}/.bashrc"
+        src_bashrc = Path("/etc/skel/.bashrc")
+        if src_bashrc.is_file():
+            shutil.copy2(src_bashrc, user_bashrc)
+        # KDE özelleştirmeleri (panel, plasmoid, duvar kağıdı, renk şeması,
+        # kısayollar) kaldırıldı: skel'de stok KDE dosyaları yok.
+        # Yeni kullanıcının ~/.config dizini (KDE ilk açılışta doldurur).
+        user_config = self.target / f"home/{c.username}/.config"
+        user_config.mkdir(parents=True, exist_ok=True)
+        # zsh: p10k yapilandirmasi ve .zshrc kullanicinin evine tasinir.
+        # NOT: hedefte /etc/skel "base" paketinden gelir; canli ISO'daki
+        # iskelet dosyalari useradd -m ile kopyalanmaz. Bu yuzden p10k ve
+        # .zshrc acikca kopyalanir (yoksa kullanici varsayilan temayi gormez).
+        for cfg in (".p10k.zsh", ".zshrc", ".zprofile"):
+            src_cfg = Path("/etc/skel") / cfg
+            if src_cfg.is_file():
+                shutil.copy2(src_cfg, self.target / f"home/{c.username}" / cfg)
+        # fastfetch yapilandirmasi ve Nodrium ASCII art (logoda kalir).
+        ff_cfg = Path("/etc/fastfetch/config.jsonc")
+        if ff_cfg.is_file():
+            self._write_target("etc/fastfetch/config.jsonc",
+                               ff_cfg.read_text(encoding="utf-8"))
+        logo_src = Path("/usr/share/fastfetch/logo")
+        if logo_src.is_dir():
+            shutil.copytree(logo_src, self.target / "usr/share/fastfetch/logo",
+                            dirs_exist_ok=True)
+            self.log("[fastfetch] Nodrium ASCII art hedefe kopyalandi")
+        # KDE özelleştirmeleri kaldırıldı: duvar kağıtları, KDE temaları,
+        # renk şemaları, SDDM temaları ve aurorae hedefe taşınmaz; kurulu
+        # sistem stok KDE kullanır.
+        # dx_pkg: derleme listesindeki DEOX paketlerini hedefe de uygula,
+        # ardindan @first-run satirlarini otomatik baslatmaya cevir.
+        self._configure_dx_pkg()
+        self._configure_first_run(c.username)
+        self._configure_alhp(cpu_level)
+        # Plymouth temasi + mkinitcpio hook'u, mkinitcpio -P'den ONCE kurulur;
+        # boylece initramfs plymouth'i icerecek sekilde uretilir.
+        self._configure_plymouth()
+        self._chroot("chown", "-R", f"{c.username}:{c.username}", f"/home/{c.username}")
+        self._chroot("mkinitcpio", "-P", timeout=1800, stream=True)
+
+    # Plymouth'un ekrana cizmesi icin gereken cekirdek parametreleri.
+    # quiet: cekirdek iletilerini gizler. splash: plymouth'i devreye alir.
+    # rd.udev.log_level=3: erken udev gurultusunu temanin uzerinden keser.
+    PLYMOUTH_CMDLINE = ("quiet", "splash", "rd.udev.log_level=3")
+
+    def _grub_cmdline(self, text: str) -> str:
+        """etc/default/grub metnine plymouth parametrelerini ekler.
+
+        GRUB_CMDLINE_LINUX_DEFAULT satiri yoksa olusturulur; varsa mevcut
+        parametreler korunur ve eksik olanlar sona eklenir.
+        """
+        ekler = [p for p in self.PLYMOUTH_CMDLINE if p not in text]
+        if not ekler:
+            return text
+        ek = " ".join(ekler)
+        mevcut = re.search(r'(?m)^\s*GRUB_CMDLINE_LINUX_DEFAULT="(.*)"\s*$', text)
+        if mevcut:
+            yeni = f'GRUB_CMDLINE_LINUX_DEFAULT="{mevcut.group(1)} {ek}"'.replace('""', '"')
+            return text[:mevcut.start()] + yeni + text[mevcut.end():]
+        return text + f'\nGRUB_CMDLINE_LINUX_DEFAULT="{ek}"\n'
+
+    # Hedefe kopyalanan plymouth tema dizini (airootfs icinde yasar).
+    PLYMOUTH_THEME_SRC = Path("/usr/share/plymouth/themes/nodrium")
+
+    def _configure_plymouth(self):
+        """Nodrium plymouth temasini hedef sisteme kurar.
+
+        Tema dosyalari airootfs icinde gelir; canli ortamda /usr/share/... /
+        altindan okunur. Hedefte ise paket kurulumundan sonra yazilmasi gerekir
+        (aksi hâlde paket icerigi tema dosyalarini ezmez, ama tema dizini
+        olusmaz). Ardindan varsayilan tema secilir ve mkinitcpio ile
+        initramfs'e islenir.
+        """
+        src = self.PLYMOUTH_THEME_SRC
+        if not src.is_dir():
+            self.log("[plymouth] tema kaynagi bulunamadi, atlandi")
+            return
+        dst = self.target / "usr/share/plymouth/themes/nodrium"
+        try:
+            shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
+        except Exception as exc:
+            self.log(f"[plymouth] tema kopyalanamadi: {exc}")
+            return
+        self.log(f"[plymouth] nodrium temasi kopyalandi ({len(list(dst.rglob('*')))} oge)")
+
+        # Varsayilan temayi sec. ONCE initramfs'i yeniden uretmeyen normal secim
+        # denenir; cunku hemen ardindan kurulum akisinda zaten `mkinitcpio -P`
+        # calistiriliyor (-R ile iki kez derleme = gereksiz 1-3 dakika kaybi).
+        # Sadece normal secim tutmazsa -R denenir.
+        for komut in (
+            ["plymouth-set-default-theme", "nodrium"],
+            ["plymouth-set-default-theme", "-R", "nodrium"],
+        ):
+            try:
+                if self._chroot_ok(*komut):
+                    self.log("[plymouth] varsayilan tema: nodrium")
+                    break
+            except Cancelled:
+                raise
+            except Exception:
+                continue
+        else:
+            default = self.target / "usr/share/plymouth/themes/default.plymouth"
+            try:
+                shutil.copytree(src, self.target / "usr/share/plymouth/themes/default",
+                                dirs_exist_ok=True, symlinks=True)
+                shutil.copy2(src / "nodrium.plymouth", default)
+                self.log("[plymouth] varsayilan tema elle yazildi")
+            except Exception as exc:
+                self.log(f"[plymouth] varsayilan tema yazilamadi: {exc}")
+
+        # mkinitcpio.conf'a plymouth hook'unu ekle (yoksa). 'udev'den sonra,
+        # 'encrypt'ten once olmali.
+        conf = self.target / "etc/mkinitcpio.conf"
+        try:
+            metin = conf.read_text(encoding="utf-8")
+            m = re.search(r"(?m)^\s*HOOKS=\((.*)\)\s*$", metin)
+            if m and "plymouth" not in m.group(1).split():
+                hooklar = m.group(1).split()
+                if "udev" in hooklar:
+                    hooklar.insert(hooklar.index("udev") + 1, "plymouth")
+                else:
+                    hooklar.insert(1, "plymouth")
+                metin = metin[:m.start()] + f"HOOKS=({' '.join(hooklar)})" + metin[m.end():]
+                conf.write_text(metin, encoding="utf-8")
+                os.chmod(conf, 0o644)
+                self.log("[plymouth] mkinitcpio HOOKS guncellendi")
+        except FileNotFoundError:
+            self.log("[plymouth] mkinitcpio.conf bulunamadi, hook eklenmedi")
+        except Exception as exc:
+            self.log(f"[plymouth] mkinitcpio.conf guncellenemedi: {exc}")
+
+    @staticmethod
+    def _esp_inventory(root: Path) -> set[str]:
+        """ESP üzerindeki mevcut dosyaları (göreli yol) listeler."""
+        found: set[str] = set()
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+            for name in filenames:
+                found.add(os.path.relpath(os.path.join(dirpath, name), root))
+        return found
+
+    def _bootloader(self, plan: Plan):
+        self._verify_mounts(plan)
+        esp_guard = None
+        if plan.boot_mode == "uefi" and plan.boot_existing:
+            esp_guard = self._esp_inventory(self.target / "boot/efi")
+            self.log(f"[EFI] Mevcut ESP'de {len(esp_guard)} dosya kaydedildi; "
+                     "yalnızca kendi dizinine yazılacak")
+        config_path = self.target / "etc/default/grub"
+        text = config_path.read_text(encoding="utf-8")
+        text = re.sub(r"(?m)^\s*#?\s*GRUB_DISABLE_OS_PROBER=.*$", "", text)
+        text = re.sub(r"(?m)^\s*#?\s*GRUB_DISTRIBUTOR=.*$", "", text)
+        text += "\nGRUB_DISTRIBUTOR=\"Nodrium OS\"\n"
+        text += "GRUB_DISABLE_OS_PROBER=" + ("true" if plan.config.mode == "wipe" else "false") + "\n"
+        # Plymouth: acilis sirasinda Nodrium temasini gosterir. quiet+splash
+        # olmadan plymouth ekrana hicbir sey cizmez; log seviyesi 3'e cekilir
+        # ki cekirdek iletileri temayi ezmesin.
+        text = self._grub_cmdline(text)
+        self._write_target("etc/default/grub", text)
+        if plan.boot_mode == "uefi":
+            destination = self.target / "boot/efi/EFI" / plan.bootloader_id
+            if destination.exists():
+                raise InstallerError("Yeni EFI dizini zaten mevcut. Başka işletim sisteminin dizini üzerine yazılmaz.")
+            self._chroot("grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                         f"--bootloader-id={plan.bootloader_id}", "--recheck", timeout=600, stream=True)
+            # --removable kullanılmaz: ortak EFI/BOOT/BOOTX64.EFI üzerine yazılmaz.
+            if not (destination / "grubx64.efi").is_file():
+                raise InstallerError("GRUB EFI yürütülebilir dosyası oluşturulamadı.")
+            entries = self.runner.run(["efibootmgr", "--verbose"], timeout=30).output
+            if plan.bootloader_id not in entries:
+                raise InstallerError("UEFI NVRAM açılış girdisi doğrulanamadı.")
+            if esp_guard is not None:
+                sonra = self._esp_inventory(self.target / "boot/efi")
+                eksik = esp_guard - sonra
+                if eksik:
+                    raise InstallerError(
+                        "Mevcut EFI dosyaları korunamadı: " + ", ".join(sorted(eksik)[:5]))
+                self.log(f"[EFI] Mevcut {len(esp_guard)} dosya korundu; "
+                         f"yalnızca /EFI/{plan.bootloader_id} eklendi")
+        else:
+            self._chroot("grub-install", "--target=i386-pc", "--recheck", plan.disk.path, timeout=600, stream=True)
+        self._chroot("grub-mkconfig", "-o", "/boot/grub/grub.cfg", timeout=600, stream=True)
+        self._chroot("grub-script-check", "/boot/grub/grub.cfg", timeout=120)
+        if plan.config.mode != "wipe":
+            # Yanına kurulum: mevcut işletim sistemleri GRUB menüsüne eklenir.
+            try:
+                bulunan = self._chroot("os-prober", timeout=300).output.strip()
+            except Exception as exc:
+                bulunan = ""
+                self.log(f"[dual-boot] os-prober çalıştırılamadı: {exc}")
+            if bulunan:
+                for satir in bulunan.splitlines():
+                    self.log("[dual-boot] bulundu: " + satir)
+            else:
+                self.log("[dual-boot] os-prober başka işletim sistemi bulamadı "
+                         "(mevcut sistemler yine de önyüklenebilir kalır)")
+        grub = self.target / "boot/grub/grub.cfg"
+        if grub.stat().st_size < 100 or "menuentry" not in grub.read_text(errors="replace"):
+            raise InstallerError("GRUB menüsü boş veya geçersiz.")
+        # Çekirdek imajı ve initramfs: linux-zen (ad sabitlenmez; glob ile
+        # herhangi bir vmlinuz-*/initramfs-* eşleşir).
+        kernels = [p for p in (self.target / "boot").glob("vmlinuz-*")
+                   if p.is_file() and p.stat().st_size > 0]
+        initrds = [p for p in (self.target / "boot").glob("initramfs-*.img")
+                   if p.is_file() and p.stat().st_size > 0]
+        if not kernels or not initrds:
+            raise InstallerError("Çekirdek imajı veya initramfs eksik: /boot")
+        if not (self.target / "etc/fstab").is_file() or (self.target / "etc/fstab").stat().st_size == 0:
+            raise InstallerError("Gerekli kurulum dosyası eksik: etc/fstab")
+        self.log("[cekirdek] /boot: " + ", ".join(p.name for p in kernels + initrds))
+        self._chroot("getent", "passwd", plan.config.username)
+        self._chroot("systemctl", "is-enabled", "NetworkManager.service", "sddm.service")
+
+    def _export_logs(self, plan: Plan):
+        self._verify_mounts(plan)
+        self._log_file.flush()
+        destination = self.target / "var/log/nodrium-installer" / self.session_id
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copytree(self.log_dir, destination)
+        os.chmod(destination, 0o700)
+        for p in destination.iterdir():
+            if p.is_file():
+                os.chmod(p, 0o600)
+
+    def cleanup(self) -> list[str]:
+        failures = []
+        if self.work:
+            # Ön kontrolden kalabilecek kendi RO ESP bağlaması da kapsanır.
+            for base in (self.target, self.work / "esp-check"):
+                if base is None:
+                    continue
+                try:
+                    self.runner.run(["sync"], timeout=None,
+                                    interruptible=False, ignore_cancel=True)
+                    import time; time.sleep(1)
+                    for mountpoint in self.inspector.mounts_under(base):
+                        self.runner.run(["umount", "-l", "--", mountpoint], timeout=None,
+                                        interruptible=False, ignore_cancel=True)
+                    if self.inspector.mount_at(base, ignore_cancel=True):
+                        self.runner.run(["umount", "-l", "--", str(base)], timeout=None,
+                                        interruptible=False, ignore_cancel=True)
+                except Exception as exc:
+                    failures.append(f"Temizleme hatası ({base}): {exc}")
+            if not failures:
+                for base in (self.target, self.work / "esp-check", self.work):
+                    if base:
+                        with contextlib.suppress(OSError):
+                            base.rmdir()  # ASLA rmtree: bağlı hedefin içeriğini silme riski yok.
+        return failures
+
+    def close(self):
+        if self._lock_file:
+            self._lock_file.close()
+            self._lock_file = None
+        if self._log_file:
+            self._log_file.close()
+            self._log_file = None
+
+    def abandon(self) -> list[str]:
+        errors = self.cleanup()
+        self.close()
+        self._prepared_plan = None
+        return errors
+
+    # Kurulum sonrası kaldırılan gereksiz masaüstü bileşenleri (debloat).
+    # Bunların hepsi isteğe bağlı uygulamalardır: sihirbaz, dosya yöneticisi,
+    # paket yönetimi (pacman/dx_pkg) ve sistem ayarları bunlar olmadan çalışır.
+    DEBLOAT_TARGET = (
+        "discover",           # uygulama mağazası (pacman/dx_pkg yeterli)
+        "plasma-welcome",     # ilk açılış tanıtım ekranı
+        "print-manager",      # yazıcı yapılandırma aracı
+        "plasma-vault",       # şifreli kasa yönetimi
+        "plasma-thunderbolt", # Thunderbolt ayarları
+        "plasma-firewall",    # güvenlik duvarı KCM (ufw komutu yeterli)
+        "plasma-disks",       # SMART disk izleme
+        "kgamma",             # gama ayarı
+        "khelpcenter",        # yardım merkezi
+    )
+
+    def _debloat(self, plan: Plan):
+        """Hedef sistemden isteğe bağlı masaüstü bileşenlerini kaldırır.
+
+        Tek tek denenir: biri kurulu değilse veya başka bir pakete bağımlıysa
+        yalnız o paket atlanır, kurulum DURMAZ.
+        """
+        kaldirilan = []
+        for pkg in self.DEBLOAT_TARGET:
+            try:
+                if not self._chroot_ok("pacman", "-Qq", pkg):
+                    continue
+                if self._chroot_ok("pacman", "-Rns", "--noconfirm", pkg):
+                    kaldirilan.append(pkg)
+                else:
+                    self.log(f"[debloat] {pkg} kaldırılamadı (bağımlılık), atlandı")
+            except Cancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[debloat] {pkg} atlandı: {exc}")
+        if kaldirilan:
+            self.log("[debloat] kaldırıldı: " + ", ".join(kaldirilan))
+        else:
+            self.log("[debloat] kaldırılacak paket bulunamadı")
+
+    def _pacstrap(self, plan: Plan):
+        """Paketleri kurar; ağ hatasında yeniden dener, gerekirse ALHP'yi bırakır.
+
+        ALHP başarısız olduğunda kurulum DURMAZ: bu yöntem ALHP depolarını
+        yapılandırmadan çıkarıp resmi depoları kullanarak son bir deneme yapar.
+        """
+        conf = "/etc/nodrium-pacman.conf"
+        base = ["pacstrap", "-K", "-C", conf] if os.path.exists(conf) else ["pacstrap", "-K"]
+        argv = [*base, str(self.target), *plan.packages]
+
+        for deneme in (1, 2):
+            try:
+                self.runner.run(argv, timeout=None, stream=True)
+                return
+            except Cancelled:
+                raise
+            except Exception as exc:
+                self.log(f"[pacstrap] deneme {deneme}/2 başarısız: {exc}")
+                self.runner.check_cancel()
+                if deneme == 1:
+                    self.log("[pacstrap] paket veritabanı yenilenip yeniden denenecek…")
+                    try:
+                        self.runner.run(["pacman", "-Syy", "--noconfirm"], timeout=1800, stream=True)
+                    except Exception as sync_exc:
+                        self.log(f"[pacstrap] senkronizasyon başarısız: {sync_exc}")
+
+        level = getattr(self, "_cpu_level", "")
+        if level:
+            self.log("[pacstrap] ALHP depoları devre dışı bırakılıyor, resmi depolarla son deneme…")
+            self._disable_alhp_install(level)
+        try:
+            self.runner.run(["pacman", "-Syy", "--noconfirm"], timeout=1800, stream=True)
+        except Exception as exc:
+            self.log(f"[pacstrap] resmi depo senkronizasyonu başarısız: {exc}")
+
+        try:
+            self.runner.run(argv, timeout=None, stream=True)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            raise InstallerError(
+                "Paket kurulumu (pacstrap) başarısız oldu: " + str(exc)) from exc
+
+    def install(self, plan: Plan, confirmation: str, acknowledged: bool) -> InstallResult:
+        if plan is not self._prepared_plan or self._install_started:
+            raise InstallerError("Yalnız bu oturumda hazırlanmış ve henüz kullanılmamış plan çalıştırılabilir.")
+        if not acknowledged or confirmation != plan.confirmation:
+            raise InstallerError("Yazılı hedef onayı/yedek kabulü eksik. Hiçbir disk işlemi yapılmadı.")
+        self._install_started = True
+        success = cancelled = False
+        message = ""
+        try:
+            self.status("1/8 — Son kimlik/kullanım kontrolü ve bölüm tablosu yedeği…", 0.17)
+            self._assert_fresh(plan)
+            self._backup(plan)
+            self.runner.check_cancel()
+            self.status("2/8 — Onaylanan bölüm planı uygulanıyor…", 0.20)
+            self._apply_layout(plan)
+            self.status("3/8 — Yalnız onaylanan yeni/hedef Linux bölümü biçimlendiriliyor…", 0.30)
+            self._format(plan)
+            self.status("4/8 — Oturuma özel hedef bağlanıyor ve doğrulanıyor…", 0.36)
+            self._mount(plan)
+            self._verify_mounts(plan)
+            # Partition modunda mevcut icerigi temizle
+            if plan.config.mode == "partition" and plan.root_existing and not plan.root_format:
+                self.log("Mevcut bolum icerigi temizleniyor...")
+                for item in self.target.iterdir():
+                    if item.name in ("lost+found",):
+                        continue
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+            self.status("5/8 — Arch Linux ve seçilen masaüstü kuruluyor…", 0.42)
+            self._pacstrap(plan)
+            self.status("5/8 — Gereksiz bileşenler ayıklanıyor…", 0.74)
+            self._debloat(plan)
+            self.status("6/8 — fstab, kullanıcı, dil ve servisler yapılandırılıyor…", 0.76)
+            # Marka varliklarini (GRUB temasi) hedefe tasi
+            self._install_brand(plan)
+            self._configure(plan)
+            self.status("7/8 — GRUB kuruluyor ve kurulum dosyaları doğrulanıyor…", 0.89)
+            self._bootloader(plan)
+            self.runner.check_cancel()
+            self.log("Çekirdek, initramfs, fstab, GRUB ve kullanıcı kontrolleri geçti.")
+            self._export_logs(plan)
+            self.status("8/8 — Veriler diske aktarılıyor ve bağlamalar ayrılıyor…", 0.97)
+            self.runner.run(["sync"], timeout=None, interruptible=False)
+            success = True
+            message = "Kurulum adımları ve son kontroller başarıyla tamamlandı."
+        except Cancelled as exc:
+            cancelled = True
+            message = str(exc)
+            self.log("İPTAL: " + message)
+        except Exception as exc:
+            message = self.runner.redact(str(exc))
+            self.log("HATA: " + message)
+            self.log(self.runner.redact(traceback.format_exc()))
+        finally:
+            errors = self.cleanup()
+            if errors:
+                success = False
+                message += "\n" + "\n".join(errors)
+                for e in errors:
+                    self.log(e)
+            if not success and self.modified:
+                message += "\nHedef diskte değişiklik yapıldı. Otomatik geri alma yok; kısmi kurulumu/bağlamaları incelemeden yeniden kurulum başlatmayın."
+            self.log(("BAŞARILI: " if success else "TAMAMLANMADI: ") + message)
+            self.emit("progress", 1.0 if success else 0.0)
+            self.close()
+            self._prepared_plan = None
+        return InstallResult(success, cancelled, message, str(self.log_dir or ""), self.modified, tuple(self.warnings))
+
+
+# GUI_IMPLEMENTATION
+
+
+# ============================================================================
+# GİRİŞ NOKTASI (CLI + PyQt6 GUI)  —  nodrium-installer'ı çalıştırılabilir yapar
+# ============================================================================
+
+def _config_from_json(engine, d):
+    """JSON dict'ten (güvenle) bir InstallConfig üretir."""
+    from pathlib import Path as _P
+    disk = d.get("disk", "")
+    if not disk:
+        raise InstallerError("config dosyasında 'disk' alanı zorunlu.")
+    node = engine.inspector.disk(disk)
+    ident = d.get("disk_identity") or list(node.identity)
+    return InstallConfig(
+        disk=disk,
+        disk_identity=tuple(ident),
+        mode=d.get("mode", "wipe"),
+        username=d.get("username", "nodrium"),
+        hostname=d.get("hostname", "nodrium-pc"),
+        password=d.get("password", ""),
+        de=d.get("de", DEFAULT_DE),
+        root_partition=d.get("root_partition", ""),
+        boot_partition=d.get("boot_partition", ""),
+        root_size_gib=int(d.get("root_size_gib", 40)),
+        locale=d.get("locale", "tr_TR.UTF-8"),
+        timezone=d.get("timezone", "Europe/Istanbul"),
+        keyboard=d.get("keyboard", "trq"),
+    )
+
+
+def _config_schema_text():
+    return (
+        "JSON şeması (örnek — hedef disk yazılmadan güvenle kurulabilen plan modları):\n"
+        "{\n"
+        '  "disk": "/dev/sda",          //  hedef fiziksel disk (--list ile gör)\n'
+        '  "mode": "wipe",              //  wipe = diski tamamen sil ve kur\n'
+        '  "username": "nodrium",\n'
+        '  "hostname": "nodrium-pc",\n'
+        '  "password": "sifre12345",     //  en az 8 karakter\n'
+        '  "de": "kde",                   //  tek masaüstü: kde (KDE Plasma)\n'
+        '  "root_size_gib": 40,          //  yeni Linux alanı (free modda 0 = tüm boş alan)\n'
+        '  "locale": "tr_TR.UTF-8",\n'
+        '  "timezone": "Europe/Istanbul",\n'
+        '  "keyboard": "trq"\n'
+        "}\n"
+    )
+
+
+def cli(argv):
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="nodrium-installer",
+        description="Nodrium OS Kurulum Aracı (Arch iso üzerinde, root ile çalışır).",
+    )
+    p.add_argument("--version", action="store_true", help="Sürümü göster ve çık.")
+    p.add_argument("--check", action="store_true", help="Ortam denetimi yap (zararsız).")
+    p.add_argument("--list", action="store_true", help="Fiziksel diskleri listele (zararsız).")
+    p.add_argument("--plan", metavar="CONFIG", help="Konfigürasyondan kurulum planı üret (hedef diske yazmaz).")
+    p.add_argument("--install", metavar="CONFIG", help="Konfigürasyondan kurulumu çalıştır.")
+    p.add_argument("--confirm", metavar="TEXT", help="--install için yazılı onay (plan.confirmation).")
+    p.add_argument("--config-schema", action="store_true", help="Örnek konfigürasyon JSON şemasını göster.")
+    p.add_argument("--gui", action="store_true", help="PyQt6 arayüzünü başlat.")
+    args = p.parse_args(argv)
+
+    if args.version:
+        print(f"Nodrium OS Installer {VERSION}")
+        return 0
+
+    if args.config_schema:
+        print(_config_schema_text())
+        return 0
+
+    if args.check:
+        problems = InstallerEngine.environment_problems()
+        if problems:
+            print("Ortam sorunları:")
+            for pr in problems:
+                print(" -", pr)
+            return 1
+        print("Ortam denetimi başarılı. Kurulum için uygun.")
+        return 0
+
+    if args.list:
+        engine = InstallerEngine()
+        try:
+            disks = engine.inspector.scan()
+        except InstallerError as exc:
+            print("Diskler listelenemedi:", exc)
+            return 1
+        if not disks:
+            print("Uygun fiziksel disk bulunamadı.")
+            return 1
+        for d in disks:
+            here = " — uygun" if not d.unavailable_reasons() else \
+                   " — " + ", ".join(d.unavailable_reasons())
+            print(f"{d.path:14s} {human_size(d.size):>10s}  {d.model or '-':28s} "
+                  f"{len(d.partitions)} bölüm{here}")
+        return 0
+
+    # --plan / --install
+    if args.plan or args.install:
+        cfg_arg = args.plan or args.install
+        try:
+            with open(cfg_arg, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print("Konfigürasyon okunamadı:", exc)
+            return 1
+
+        emit = lambda kind, payload: None  # sessiz CLI
+        engine = InstallerEngine(emit=emit)
+        try:
+            config = _config_from_json(engine, raw)
+            plan = engine.prepare(config)
+        except InstallerError as exc:
+            print("Ön kontrol hatası:", exc)
+            return 1
+
+        print(plan.summary())
+        print()
+        if not args.install:
+            print("Plan hazır — hedef diske henüz yazılmadı. --install ile gerçek kurulumu başlatın.")
+            return 0
+
+        # gerçek kurulum: yazılı onay gerektirir
+        confirmation = args.confirm
+        if not confirmation:
+            if sys.stdin.isatty():
+                confirmation = input("Onay yazın (%s): " % plan.confirmation).strip()
+            else:
+                print("--install için --confirm '%s' onayı zorunlu." % plan.confirmation)
+                return 1
+        if confirmation != plan.confirmation:
+            print("Onay eşleşmiyor. Hiçbir disk işlemi yapılmadı.")
+            return 1
+
+        result = engine.install(plan, confirmation, True)
+        print("=" * 60)
+        print("KURULUM", "BAŞARILI" if result.success else "TAMAMLANMADI")
+        print(result.message)
+        print("Log dizini:", result.log_dir)
+        if result.warnings:
+            print("Uyarılar:")
+            for w in result.warnings:
+                print(" -", w)
+        return 0 if result.success else 1
+
+    if args.gui or len(sys.argv) == 1:
+        return gui()
+
+    p.print_help()
+    return 2
+
+
+# ============================================================================
+# PyQt6 MASAÜSTÜ ARAYÜZÜ
+# ============================================================================
+
+def gui():
+    """PyQt6 masaüstü arayüzü. PyQt6 kurulamazsa komut satırı yönlendirmesi verir."""
+    try:
+        from PyQt6.QtWidgets import (
+            QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+            QGridLayout, QLabel, QLineEdit, QComboBox, QPushButton, QTextEdit,
+            QProgressBar, QDoubleSpinBox, QGroupBox, QSplitter, QMessageBox,
+            QStackedWidget,
+        )
+        from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QTimer
+        from PyQt6.QtGui import QFont, QColor, QPalette, QTextCursor
+    except Exception as exc:
+        print("PyQt6 arayüzü başlatılamadı:", exc)
+        print("CLI kullanın:  sudo -E python3 nodrium-installer --help")
+        return 1
+
+    class Worker(QThread):
+        """Arka plan iş parçacığı — plan oluşturma ve kurulum."""
+        log_signal = pyqtSignal(str)
+        status_signal = pyqtSignal(str)
+        progress_signal = pyqtSignal(float)
+        finished_signal = pyqtSignal(object)
+        error_signal = pyqtSignal(str)
+
+        def __init__(self, task, *args):
+            super().__init__()
+            self.task = task
+            self.args = args
+            self.result = None
+            self.error = None
+
+        def run(self):
+            def emit(kind, payload):
+                if kind == "log":
+                    self.log_signal.emit(str(payload))
+                elif kind == "status":
+                    self.status_signal.emit(str(payload))
+                elif kind == "progress":
+                    self.progress_signal.emit(float(payload))
+
+            try:
+                if self.task == "plan":
+                    config, _ = self.args
+                    engine = InstallerEngine(emit=emit)
+                    plan = engine.prepare(config)
+                    self.result = (plan, engine)
+                elif self.task == "install":
+                    engine, plan = self.args
+                    # Motorun yayincisi plan is parcaciginda baglanmisti;
+                    # kurulum loglari bu yuzden plan sayfasindaki kutuya
+                    # dusuyor, "Kurulum Gunlugu" bos kaliyordu. Yayiniciyi
+                    # bu is parcacigina bagla.
+                    engine.set_emitter(emit)
+                    result = engine.install(plan, plan.confirmation, True)
+                    self.result = result
+                elif self.task == "disks":
+                    engine = InstallerEngine(emit=emit)
+                    disks = engine.inspector.scan()
+                    self.result = (engine, disks)
+            except Exception as exc:
+                self.error = str(exc)
+
+            if self.error:
+                self.error_signal.emit(self.error)
+            else:
+                self.finished_signal.emit(self.result)
+
+        def get_result(self):
+            if self.error:
+                raise InstallerError(self.error)
+            return self.result
+
+    class NodriumInstallerWindow(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Nodrium OS Kurulum Aracı")
+            self.resize(1150, 720)
+            self.setMinimumSize(1000, 620)
+            self.engine = None
+            self.plan = None
+            self.busy = False
+            self.disks = []
+            self.selected_disk = None
+            self.worker = None
+            self._cancelled = False
+            self._install_started_at = None
+            self._elapsed_timer = QTimer(self)
+            self._elapsed_timer.setInterval(1000)
+            self._elapsed_timer.timeout.connect(self._tick_elapsed)
+            self._build_ui()
+            self._refresh_disks()
+
+        def _build_ui(self):
+            central = QWidget()
+            self.setCentralWidget(central)
+            layout = QVBoxLayout(central)
+            layout.setSpacing(8)
+
+            # Başlık
+            title = QLabel("Nodrium OS Kurulum Aracı")
+            title.setFont(QFont("Sans Serif", 18, QFont.Weight.Bold))
+            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            title.setStyleSheet("color: #6FA8FF; padding: 6px;")
+            layout.addWidget(title)
+
+            # Sayfalar (sihirbaz) — her bolum ayri sayfada, sikismadan.
+            self.stack = QStackedWidget()
+
+            # ---- Sayfa 1: Disk ve bolumleme ----
+            page_disk = QWidget()
+            v_disk = QVBoxLayout(page_disk)
+            disk_box = QGroupBox("Disk ve Bölümleme")
+            disk_grid = QGridLayout()
+            disk_grid.setSpacing(10)
+
+            drow = 0
+            disk_grid.addWidget(QLabel("Hedef disk:"), drow, 0)
+            self.disk_combo = QComboBox()
+            self.disk_combo.currentIndexChanged.connect(self._on_disk_changed)
+            disk_grid.addWidget(self.disk_combo, drow, 1, 1, 2)
+            self.btn_scan = QPushButton("Yeniden Tara")
+            self.btn_scan.clicked.connect(self._refresh_disks)
+            disk_grid.addWidget(self.btn_scan, drow, 3)
+
+            drow += 1
+            disk_grid.addWidget(QLabel("Kurulum modu:"), drow, 0)
+            self.mode_combo = QComboBox()
+            for key, desc in MODES.items():
+                self.mode_combo.addItem(f"{key} — {desc}", key)
+            self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+            disk_grid.addWidget(self.mode_combo, drow, 1, 1, 3)
+
+            drow += 1
+            self.boot_part_label = QLabel("Boot bölümü (EFI):")
+            disk_grid.addWidget(self.boot_part_label, drow, 0)
+            self.boot_part_combo = QComboBox()
+            disk_grid.addWidget(self.boot_part_combo, drow, 1, 1, 3)
+            self.boot_part_label.hide()
+            self.boot_part_combo.hide()
+
+            drow += 1
+            self.root_part_label = QLabel("Root bölümü:")
+            disk_grid.addWidget(self.root_part_label, drow, 0)
+            self.root_part_combo = QComboBox()
+            disk_grid.addWidget(self.root_part_combo, drow, 1, 1, 3)
+            self.root_part_label.hide()
+            self.root_part_combo.hide()
+
+            drow += 1
+            disk_grid.addWidget(QLabel("Yeni Linux alanı (GiB):"), drow, 0)
+            self.root_size = QDoubleSpinBox()
+            self.root_size.setRange(0, 2048)
+            self.root_size.setDecimals(0)
+            self.root_size.setValue(40)
+            disk_grid.addWidget(self.root_size, drow, 1, 1, 3)
+
+            disk_box.setLayout(disk_grid)
+            v_disk.addWidget(disk_box)
+            v_disk.addStretch(1)
+            self.stack.addWidget(page_disk)
+
+            # ---- Sayfa 2: Kullanici ve sistem ----
+            page_sys = QWidget()
+            v_sys = QVBoxLayout(page_sys)
+            sys_box = QGroupBox("Kullanıcı ve Sistem")
+            sys_grid = QGridLayout()
+            sys_grid.setSpacing(10)
+
+            srow = 0
+            sys_grid.addWidget(QLabel("Kullanıcı adı:"), srow, 0)
+            self.username = QLineEdit("nodrium")
+            sys_grid.addWidget(self.username, srow, 1, 1, 3)
+
+            srow += 1
+            sys_grid.addWidget(QLabel("Bilgisayar adı:"), srow, 0)
+            self.hostname = QLineEdit("nodrium-pc")
+            sys_grid.addWidget(self.hostname, srow, 1, 1, 3)
+
+            srow += 1
+            sys_grid.addWidget(QLabel("Parola (en az 3):"), srow, 0)
+            self.password = QLineEdit()
+            self.password.setEchoMode(QLineEdit.EchoMode.Password)
+            sys_grid.addWidget(self.password, srow, 1, 1, 3)
+
+            srow += 1
+            sys_grid.addWidget(QLabel("Masaüstü:"), srow, 0)
+            self.de_combo = QComboBox()
+            for key, info in DES.items():
+                self.de_combo.addItem(f"{info['name']} ({key})", key)
+            sys_grid.addWidget(self.de_combo, srow, 1, 1, 3)
+
+            srow += 1
+            sys_grid.addWidget(QLabel("Dil:"), srow, 0)
+            self.locale_combo = QComboBox()
+            self.locale_combo.addItem("tr_TR.UTF-8", "tr_TR.UTF-8")
+            self.locale_combo.addItem("en_US.UTF-8", "en_US.UTF-8")
+            sys_grid.addWidget(self.locale_combo, srow, 1)
+
+            sys_grid.addWidget(QLabel("Saat dilimi:"), srow, 2)
+            self.tz_combo = QComboBox()
+            self.tz_combo.addItem("Europe/Istanbul", "Europe/Istanbul")
+            self.tz_combo.addItem("UTC", "UTC")
+            sys_grid.addWidget(self.tz_combo, srow, 3)
+
+            srow += 1
+            sys_grid.addWidget(QLabel("Klavye:"), srow, 0)
+            self.kb_combo = QComboBox()
+            self.kb_combo.addItem("trq", "trq")
+            self.kb_combo.addItem("us", "us")
+            sys_grid.addWidget(self.kb_combo, srow, 1)
+
+            sys_box.setLayout(sys_grid)
+            v_sys.addWidget(sys_box)
+            v_sys.addStretch(1)
+            self.stack.addWidget(page_sys)
+
+            # ---- Sayfa 3: Plan ve onay ----
+            page_plan = QWidget()
+            v_plan = QVBoxLayout(page_plan)
+            plan_box = QGroupBox("Kurulum Planı")
+            plan_v = QVBoxLayout()
+            self.plan_text = QTextEdit()
+            self.plan_text.setReadOnly(True)
+            self.plan_text.setFont(QFont("Monospace", 9))
+            self.plan_text.setStyleSheet("background-color: #06122B; color: #C7D6FF; border: 1px solid #2C55A8; border-radius: 6px;")
+            self.plan_text.setPlaceholderText(
+                "Ön kontrolü çalıştırmak için alttaki 'Ön Kontrol + Plan Oluştur' düğmesine basın.")
+            plan_v.addWidget(self.plan_text)
+            plan_box.setLayout(plan_v)
+            v_plan.addWidget(plan_box, stretch=1)
+
+            confirm_box = QGroupBox("Yazılı Onay")
+            confirm_layout = QVBoxLayout()
+            hint = QLabel('Plan çıktısındaki onay kelimesini buraya yazın (örn. "SIL /dev/sda")')
+            hint.setStyleSheet("color: #8FA6D8;")
+            confirm_layout.addWidget(hint)
+            self.confirm = QLineEdit()
+            self.confirm.setPlaceholderText("Onayı buraya yazın")
+            confirm_layout.addWidget(self.confirm)
+            confirm_box.setLayout(confirm_layout)
+            v_plan.addWidget(confirm_box)
+            self.stack.addWidget(page_plan)
+
+            # ---- Sayfa 4: Kurulum günlüğü ----
+            page_inst = QWidget()
+            v_inst = QVBoxLayout(page_inst)
+            log_box = QGroupBox("Kurulum Günlüğü")
+            log_layout = QVBoxLayout()
+            self.log_text = QTextEdit()
+            self.log_text.setReadOnly(True)
+            self.log_text.setFont(QFont("Monospace", 9))
+            self.log_text.setStyleSheet("background-color: #06122B; color: #C7D6FF; border: 1px solid #2C55A8; border-radius: 6px;")
+            log_layout.addWidget(self.log_text)
+            log_box.setLayout(log_layout)
+            v_inst.addWidget(log_box)
+            self.stack.addWidget(page_inst)
+
+            layout.addWidget(self.stack, stretch=1)
+
+            # Durum + ilerleme (tüm sayfalarda görünür)
+            status_row = QHBoxLayout()
+            self.status_label = QLabel("Başlatılıyor...")
+            self.status_label.setStyleSheet("color: #BFD3FF; font-weight: bold;")
+            status_row.addWidget(self.status_label, 1)
+            self.elapsed_label = QLabel("")
+            self.elapsed_label.setStyleSheet("color: #8FA6D8; font-family: monospace;")
+            status_row.addWidget(self.elapsed_label)
+            layout.addLayout(status_row)
+
+            self.progress = QProgressBar()
+            self.progress.setValue(0)
+            layout.addWidget(self.progress)
+
+            # Navigasyon + eylem butonları — pencerenin EN ALTINDA, yatay
+            nav_row = QHBoxLayout()
+            self.btn_back = QPushButton("‹ Geri")
+            self.btn_back.clicked.connect(self._on_back)
+            nav_row.addWidget(self.btn_back)
+            nav_row.addStretch()
+            self.btn_plan = QPushButton("Ön Kontrol + Plan Oluştur")
+            self.btn_plan.clicked.connect(self._on_plan)
+            nav_row.addWidget(self.btn_plan)
+            self.btn_install = QPushButton("KUR")
+            self.btn_install.setStyleSheet("QPushButton { background-color: #1E7A3C; color: #EAFBEF; font-weight: bold; padding: 8px 20px; border: none; border-radius: 6px; } QPushButton:hover { background-color: #24924A; } QPushButton:disabled { background-color: #14361F; color: #6E8C79; }")
+            self.btn_install.clicked.connect(self._on_install)
+            nav_row.addWidget(self.btn_install)
+            self.btn_cancel = QPushButton("İPTAL")
+            self.btn_cancel.setStyleSheet("QPushButton { background-color: #B32E3A; color: #FFECEE; padding: 8px 20px; border: none; border-radius: 6px; } QPushButton:hover { background-color: #CC3A47; } QPushButton:disabled { background-color: #3A1A1E; color: #8C6E72; }")
+            self.btn_cancel.clicked.connect(self._on_cancel)
+            self.btn_cancel.setEnabled(False)
+            nav_row.addWidget(self.btn_cancel)
+            self.btn_next = QPushButton("İleri ›")
+            self.btn_next.clicked.connect(self._on_next)
+            nav_row.addWidget(self.btn_next)
+            layout.addLayout(nav_row)
+
+            # Alt adım şeridi — sayfalar (Disk → Sistem → Plan → Kurulum)
+            step_bar = QHBoxLayout()
+            step_bar.setSpacing(6)
+            self.step_labels = []
+            for _metin in ("1 · Disk", "2 · Sistem", "3 · Plan", "4 · Kurulum"):
+                _adim = QLabel(_metin)
+                _adim.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                step_bar.addWidget(_adim, 1)
+                self.step_labels.append(_adim)
+            layout.addLayout(step_bar)
+
+            self._go_to(0)
+
+            # Stil — Mavi tema
+            self.setStyleSheet("""
+                QMainWindow { background-color: #0A1633; }
+                QWidget { color: #E6EDFF; }
+                QLabel { color: #D8E3FF; }
+                QGroupBox {
+                    font-weight: bold; color: #9FC0FF;
+                    border: 1px solid #21407F; border-radius: 8px;
+                    margin-top: 10px; padding: 16px 10px 10px 10px;
+                    background-color: #0E1F44;
+                }
+                QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #6FA8FF; }
+                QPushButton {
+                    padding: 6px 14px; border: 1px solid #2C55A8; border-radius: 6px;
+                    background-color: #16306A; color: #DCE8FF;
+                }
+                QPushButton:hover { background-color: #1E3F88; }
+                QPushButton:pressed { background-color: #2F6BFF; }
+                QPushButton:disabled { color: #6B7BA8; border-color: #1B2C55; background-color: #101E3F; }
+                QLineEdit, QComboBox, QDoubleSpinBox {
+                    padding: 5px; border: 1px solid #2C55A8; border-radius: 6px;
+                    background-color: #0B1B3E; color: #EAF2FF;
+                    selection-background-color: #2F6BFF; selection-color: #FFFFFF;
+                }
+                QComboBox QAbstractItemView {
+                    background-color: #0E1F44; color: #EAF2FF;
+                    selection-background-color: #2F6BFF; selection-color: #FFFFFF;
+                }
+                QProgressBar {
+                    border: 1px solid #2C55A8; border-radius: 6px;
+                    background-color: #0B1B3E; text-align: center; color: #EAF2FF;
+                }
+                QProgressBar::chunk { background-color: #2F6BFF; border-radius: 5px; }
+                QTextEdit { border: 1px solid #2C55A8; border-radius: 6px; background-color: #06122B; color: #C7D6FF; }
+            """)
+
+        def _set_busy(self, busy):
+            self.busy = busy
+            self.btn_plan.setEnabled(not busy)
+            self.btn_install.setEnabled(not busy)
+            self.btn_scan.setEnabled(not busy)
+            self.disk_combo.setEnabled(not busy)
+            self.mode_combo.setEnabled(not busy)
+            self.de_combo.setEnabled(not busy)
+            self.username.setEnabled(not busy)
+            self.hostname.setEnabled(not busy)
+            self.password.setEnabled(not busy)
+            self.root_size.setEnabled(not busy)
+            self.locale_combo.setEnabled(not busy)
+            self.tz_combo.setEnabled(not busy)
+            self.kb_combo.setEnabled(not busy)
+            self.btn_cancel.setEnabled(busy)
+            self.btn_back.setEnabled(not busy)
+            self.btn_next.setEnabled(not busy)
+            self._update_nav()
+            if busy:
+                self.status_label.setText("Çalışıyor...")
+
+        def _set_step(self, current):
+            """Alt adım şeridinde etkin sayfayı vurgular.
+
+            current: sayfa indeksi (0=Disk, 1=Sistem, 2=Plan, 3=Kurulum).
+            current >= adım sayısı ise tüm adımlar 'tamamlandı' görünür.
+            """
+            stiller = {
+                "todo": "padding: 6px 12px; border-radius: 6px; background: #12244C; color: #7C90C4;",
+                "current": "padding: 6px 12px; border-radius: 6px; background: #2F6BFF; color: #ffffff; font-weight: bold;",
+                "done": "padding: 6px 12px; border-radius: 6px; background: #1E3F8F; color: #C7DAFF;",
+            }
+            for i, adim in enumerate(getattr(self, "step_labels", [])):
+                durum = "current" if i == current else ("done" if i < current else "todo")
+                adim.setStyleSheet("QLabel { " + stiller[durum] + " }")
+
+        def _append_log(self, text):
+            self.log_text.append(text)
+            self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+
+        def _append_plan_log(self, text):
+            self.plan_text.append(text)
+            self.plan_text.moveCursor(QTextCursor.MoveOperation.End)
+
+        def _go_to(self, index):
+            """Sayfalar arasında geçiş yapar ve adım şeridini günceller."""
+            index = max(0, min(index, self.stack.count() - 1))
+            self.stack.setCurrentIndex(index)
+            self._set_step(index)
+            self._update_nav()
+
+        def _on_next(self):
+            if not self.busy:
+                self._go_to(self.stack.currentIndex() + 1)
+
+        def _on_back(self):
+            if not self.busy:
+                self._go_to(self.stack.currentIndex() - 1)
+
+        def _tick_elapsed(self):
+            """KUR'a basıldıktan sonra geçen süreyi saniyede bir günceller."""
+            if self._install_started_at is None:
+                return
+            gecen = int(time.monotonic() - self._install_started_at)
+            self.elapsed_label.setText("Kurulumdan bu yana: " + format_duration(gecen))
+
+        def _start_elapsed(self):
+            self._install_started_at = time.monotonic()
+            self.elapsed_label.setStyleSheet(
+                "color: #9CC4FF; font-family: monospace; font-weight: bold;")
+            self._tick_elapsed()
+            self._elapsed_timer.start()
+
+        def _stop_elapsed(self) -> str:
+            """Sayacı durdurur, geçen toplam süreyi döndürür."""
+            self._elapsed_timer.stop()
+            if self._install_started_at is None:
+                return ""
+            gecen = int(time.monotonic() - self._install_started_at)
+            metin = format_duration(gecen)
+            self.elapsed_label.setText("Kurulum süresi: " + metin)
+            return metin
+
+        def _update_nav(self):
+            """Geçerli sayfaya göre butonların görünürlüğünü ayarlar."""
+            if not hasattr(self, "stack"):
+                return
+            i = self.stack.currentIndex()
+            self.btn_back.setVisible(i > 0)
+            self.btn_next.setVisible(i < 2)
+            self.btn_plan.setVisible(i == 2)
+            self.btn_install.setVisible(i == 2)
+            self.btn_cancel.setVisible(i >= 2)
+
+        def _current_config(self):
+            disk_id = self.disk_combo.currentData()
+            mode = self.mode_combo.currentData() or "wipe"
+            root_part = ""
+            boot_part = ""
+            if mode in ("partition", "free"):
+                boot_part = self.boot_part_combo.currentData() or ""
+            if mode == "partition":
+                root_part = self.root_part_combo.currentData() or ""
+            return InstallConfig(
+                disk=disk_id or "",
+                disk_identity=self.selected_disk.identity if self.selected_disk else (),
+                mode=mode,
+                username=self.username.text().strip(),
+                hostname=self.hostname.text().strip(),
+                password=self.password.text(),
+                de=self.de_combo.currentData() or "kde",
+                root_partition=root_part,
+                boot_partition=boot_part,
+                root_size_gib=int(self.root_size.value()),
+                locale=self.locale_combo.currentData() or "tr_TR.UTF-8",
+                timezone=self.tz_combo.currentData() or "Europe/Istanbul",
+                keyboard=self.kb_combo.currentData() or "trq",
+            )
+
+        def _refresh_disks(self):
+            self._set_busy(True)
+            self.status_label.setText("Diskler taranıyor...")
+            self.worker = Worker("disks")
+            self.worker.finished_signal.connect(self._on_disks_done)
+            self.worker.error_signal.connect(self._on_disks_error)
+            self.worker.start()
+
+        @pyqtSlot(object)
+        def _on_disks_done(self, result):
+            engine, disks = result
+            self.engine = engine
+            self.disks = disks
+            self.disk_combo.clear()
+            for d in disks:
+                self.disk_combo.addItem(f"{d.path} — {human_size(d.size)} — {d.model or '-'}", d.path)
+            self.selected_disk = disks[0] if disks else None
+            self._set_busy(False)
+            self.status_label.setText("Disk seçildi: " + (disks[0].path if disks else "yok"))
+
+        @pyqtSlot(str)
+        def _on_disks_error(self, msg):
+            self._set_busy(False)
+            self.status_label.setText("Diskler okunamadı: " + msg)
+
+        def _on_disk_changed(self, index):
+            path = self.disk_combo.currentData()
+            if not path:
+                self.selected_disk = None
+                return
+            for d in self.disks:
+                if d.path == path:
+                    self.selected_disk = d
+                    break
+            self._populate_partitions()
+
+        def _on_mode_changed(self, index):
+            mode = self.mode_combo.currentData()
+            show_boot = mode in ("partition", "free")
+            show_root = mode == "partition"
+            self.boot_part_label.setVisible(show_boot)
+            self.boot_part_combo.setVisible(show_boot)
+            self.root_part_label.setVisible(show_root)
+            self.root_part_combo.setVisible(show_root)
+            # Yanına kurulum seçildiğinde en uygun boş bölüm + ESP otomatik seçilir.
+            if show_boot:
+                self._populate_partitions()
+
+        def _populate_partitions(self):
+            self.boot_part_combo.clear()
+            self.root_part_combo.clear()
+            if not self.selected_disk:
+                return
+            boot_mode = "uefi" if Path("/sys/firmware/efi").is_dir() else "bios"
+            for p in self.selected_disk.partitions:
+                size_bytes = p.size
+                label = f"{p.path} — {human_size(size_bytes)} — {p.fstype or 'bos'}"
+                is_fat = p.fstype in ("vfat", "fat32", "fat16")
+                is_boot_sized = size_bytes >= 32 * MIB
+                if boot_mode == "uefi":
+                    if is_fat and is_boot_sized:
+                        self.boot_part_combo.addItem(label, p.path)
+                else:
+                    if is_fat or (p.fstype == "" and is_boot_sized):
+                        self.boot_part_combo.addItem(label, p.path)
+                if p.fstype in ("ext4", "btrfs", "xfs", "ntfs", ""):
+                    self.root_part_combo.addItem(label, p.path)
+            # Otomatik dual boot: mevcut ESP ilk sıraya, kök için dosya sistemi
+            # olmayan (boş) en büyük bölüm seçilir. Diğer bölümlere dokunulmaz.
+            if self.boot_part_combo.count():
+                self.boot_part_combo.setCurrentIndex(0)
+            if self.root_part_combo.count():
+                best = 0
+                best_size = -1
+                for i in range(self.root_part_combo.count()):
+                    path = self.root_part_combo.itemData(i)
+                    node = next((x for x in self.selected_disk.partitions if x.path == path), None)
+                    if node is None or node.size < MIN_ROOT:
+                        continue
+                    if node.fstype == "" and node.size > best_size:
+                        best, best_size = i, node.size
+                self.root_part_combo.setCurrentIndex(best)
+
+        def _on_plan(self):
+            if self.busy:
+                return
+            cfg = self._current_config()
+            self._set_busy(True)
+            self.status_label.setText("Ön kontrol ve plan oluşturuluyor...")
+            self.worker = Worker("plan", cfg, None)
+            self.worker.log_signal.connect(self._append_plan_log)
+            self.worker.status_signal.connect(lambda t: self.status_label.setText(t))
+            self.worker.progress_signal.connect(lambda v: self.progress.setValue(int(v * 100)))
+            self.worker.finished_signal.connect(self._on_plan_done)
+            self.worker.error_signal.connect(self._on_plan_error)
+            self.worker.start()
+
+        @pyqtSlot(object)
+        def _on_plan_done(self, result):
+            plan, engine = result
+            self.plan = plan
+            self.engine = engine
+            self._set_busy(False)
+            self._append_plan_log("=" * 50)
+            self._append_plan_log(plan.summary())
+            self._append_plan_log("=" * 50)
+            self.confirm.setPlaceholderText(plan.confirmation)
+            self.status_label.setText("Plan hazır. Onayı yazıp KUR'a basın.")
+            self.progress.setValue(15)
+            self._set_step(2)
+
+        @pyqtSlot(str)
+        def _on_plan_error(self, msg):
+            self._set_busy(False)
+            self._append_log("PLAN HATASI: " + msg)
+            # "loga bakin" demek YETMEZ. Plan logu 3. sayfada (Plan) duruyor;
+            # kullanici 1. sayfada kalip hatayi okuyamayinca sihirbaz neden
+            # basarisiz oldugunu goremiyor ve ilerleyemiyor. Bu yuzden hata
+            # hem plan loguna yazilir hem de kullanici plan sayfasina alinir.
+            self._append_plan_log("PLAN HATASI: " + msg)
+            self._go_to(2)
+            self.status_label.setText("Plan oluşturulamadı: " + msg)
+
+        def _on_install(self):
+            if self.busy:
+                return
+            if not self.plan:
+                self.status_label.setText("Önce 'Ön Kontrol + Plan Oluştur' çalıştırın.")
+                return
+            typed = self.confirm.text().strip()
+            if typed != self.plan.confirmation:
+                self.status_label.setText("Onay eşleşmiyor. Yazılı onay: '%s'" % self.plan.confirmation)
+                return
+            self._cancelled = False
+            self._start_elapsed()
+            self._go_to(3)
+            self._set_busy(True)
+            self.status_label.setText("Kurulum başlatılıyor...")
+            self.worker = Worker("install", self.engine, self.plan)
+            self.worker.log_signal.connect(self._append_log)
+            self.worker.status_signal.connect(lambda t: self.status_label.setText(t))
+            self.worker.progress_signal.connect(lambda v: self.progress.setValue(int(v * 100)))
+            self.worker.finished_signal.connect(self._on_install_done)
+            self.worker.error_signal.connect(self._on_install_error)
+            self.worker.start()
+
+        @pyqtSlot(object)
+        def _on_install_done(self, result):
+            sure = self._stop_elapsed()
+            self._set_busy(False)
+            self._append_log("=" * 50)
+            self._append_log("KURULUM " + ("BAŞARILI" if result.success else "TAMAMLANMADI"))
+            if sure:
+                self._append_log("Kurulum süresi: " + sure)
+            self._append_log(result.message)
+            self._append_log("Log dizini: " + result.log_dir)
+            self.status_label.setText("Kurulum " + ("tamamlandı." if result.success else "sonlandı."))
+            self.progress.setValue(100 if result.success else 0)
+            if result.warnings:
+                for w in result.warnings:
+                    self._append_log("Uyarı: " + w)
+            if result.success:
+                self._set_step(4)
+                QMessageBox.information(self, "Kurulum Başarılı",
+                    "Kurulum başarıyla tamamlandı!\n\n" + result.message
+                    + (f"\n\nKurulum süresi: {sure}" if sure else ""))
+
+        @pyqtSlot(str)
+        def _on_install_error(self, msg):
+            self._stop_elapsed()
+            self._set_busy(False)
+            self._append_log("KURULUM HATASI: " + msg)
+            self.status_label.setText("Kurulum hatası — loga bakın.")
+            QMessageBox.critical(self, "Kurulum Hatası", "Kurulum hatası oluştu:\n\n" + msg)
+
+        def _on_cancel(self):
+            if self.worker and self.worker.isRunning():
+                self._cancelled = True
+                if self.engine:
+                    self.engine.cancel.set()
+                self.status_label.setText("İptal ediliyor...")
+                self.btn_cancel.setEnabled(False)
+
+        def closeEvent(self, event):
+            if self.worker and self.worker.isRunning():
+                reply = QMessageBox.question(self, "Kurulum Devam Ediyor",
+                    "Kurulum devam ediyor. Pencereyi kapatmak istediğinizden emin misiniz?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                if reply == QMessageBox.StandardButton.No:
+                    event.ignore()
+                    return
+                if self.engine:
+                    self.engine.cancel.set()
+                self.worker.wait(5000)
+            event.accept()
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = NodriumInstallerWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

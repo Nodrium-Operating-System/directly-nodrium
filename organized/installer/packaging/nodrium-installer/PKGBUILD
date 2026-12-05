@@ -1,0 +1,43 @@
+# Nodrium OS Kurulum Sihirbazı — Arch Linux paketi
+#
+# Sihirbaz ayrı bir paket olarak dağıtılır çünkü DEOX kataloğundan
+# güncellenebilmesi gerekir: kullanıcı `deox -S nodrium-installer` ile
+# yeni sürümü alır, elle dosya kopyalamaz.
+#
+# Paket iki kanaldan da kullanılır:
+#   1. Yerel depo (nodrium-local) — canlı ISO'da ve kurulan sistemde
+#      çevrimdışı kurulum.
+#   2. DEOX kataloğu — güncelleme kanalı.
+#
+# Bağımlılık kuralı: DEOX kurulum yolu `pacman -U` ile çalışır ve pacman
+# eksik bağımlılıkta kurulumu TÜMÜYLE reddeder. Arayüz kütüphaneleri bu
+# yüzden optdepend'dir; canlı ISO'da ve kurulan sistemde bunlar zaten
+# kuruludur (python-pyqt6, qt6-* — BASE_PACKAGES / packages.x86_64).
+pkgname=nodrium-installer
+pkgver=2.0.0
+pkgrel=19
+pkgdesc="Nodrium OS kurulum sihirbazı (PyQt6, 4 adımlı, Türkçe)"
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'python')
+optdepends=('python-pyqt6: grafik arayüz'
+            'python-pyqt6-sip: grafik arayüz'
+            'python-gobject: grafik arayüz'
+            'qt6-base: grafik arayüz'
+            'qt6-declarative: grafik arayüz'
+            'qt6-svg: grafik arayüz')
+source=('nodrium-installer'
+        'nodrium-installer-launch'
+        'nodrium-installer.desktop'
+        'nodrium-logo.png')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+	install -Dm755 "$srcdir/nodrium-installer" "$pkgdir/usr/bin/nodrium-installer"
+	install -Dm755 "$srcdir/nodrium-installer-launch" "$pkgdir/usr/bin/nodrium-installer-launch"
+	install -Dm644 "$srcdir/nodrium-installer.desktop" \
+		"$pkgdir/usr/share/applications/nodrium-installer.desktop"
+	install -Dm644 "$srcdir/nodrium-logo.png" "$pkgdir/usr/share/pixmaps/nodrium-logo.png"
+	install -Dm644 "$srcdir/nodrium-logo.png" \
+		"$pkgdir/usr/share/icons/hicolor/256x256/apps/nodrium-logo.png"
+}
